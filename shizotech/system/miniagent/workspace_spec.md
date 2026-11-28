@@ -44,7 +44,8 @@ When a turn reaches a terminal status, `SessionManager.finish_terminal` folds th
 (`ws_fold_events`): consecutive reasoning / text deltas of one block become one `delta` event
 with the block's full text and the last delta's `seq`, so a finished session does not keep
 hundreds of one-token events. The stream while the turn runs is still raw, and `chat.json`
-remains the transcript.
+remains the transcript. Terminal `session.json` files written before this fold are folded and
+persisted when the session manager loads them.
 
 Workspaces are bound to physical directories and can be nested. `parent` is a workspace id;
 a child created without an explicit path goes below the parent's directory. A top-level

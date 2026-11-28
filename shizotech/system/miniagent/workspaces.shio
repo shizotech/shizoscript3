@@ -1026,7 +1026,21 @@ class SessionManager {
             if(s.status == "queued" && !queue_contains(s.id))
                 queue.push_back(s.id);
 
-            if(restarted)
+            // old session.json files (before terminal folding) still carry raw token
+            // deltas; fold them when the terminal session is loaded and persist the
+            // smaller replay window once.
+            folded_changed = false;
+
+            if(s.status == "done" || s.status == "failed" || s.status == "question" || s.status == "stopped") {
+                folded = ws_fold_events(s.events);
+
+                if(folded.size() != s.events.size()) {
+                    s.events = folded;
+                    folded_changed = true;
+                }
+            }
+
+            if(restarted || folded_changed)
                 save_session(sid);
         }
 
