@@ -985,6 +985,15 @@ class openai_api
 		return result_json;
 	}
 
+	// An upper bound of the tokens of the next request without asking the server: the characters of the whole body
+	// (messages, tools) and the prompt, two characters per token (text has three to four; JSON, code and German words
+	// with umlauts fewer). For "is this far below the limit": below, token_count_prompt is not needed. 2026-12-11: on a
+	// server without a prefix cache token_count_prompt costs a whole prompt evaluation (70 s for 71k tokens measured)
+	// before every task.
+	token_estimate(prompt) {
+		return (std.len(std.string(body)) + std.len(std.string(prompt ?? ""))) / 2;
+	}
+
 	token_count_prompt(prompt) {
 		_body = body.copy();
 		_body.stream = json.bool(false);

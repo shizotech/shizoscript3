@@ -462,7 +462,12 @@ class miniagent
 		_injected_internal = false;
 
 		//First, check if chat history needs compaction
-		if(model_config.max_tokens) {
+		//The exact count is a request of its own with the whole prompt (max_tokens 1); a server without a prefix
+		//cache evaluates the prompt twice then. So first the estimate (an upper bound): far below the limit, no count.
+		//A context without token_estimate (a stub of a test, another API class) is counted as before.
+		count_needed = true;
+		try { count_needed = llm_api.context.token_estimate(prompt) > model_config.max_tokens/2; } catch(e) { count_needed = true; }
+		if(model_config.max_tokens && count_needed) {
 			total_tokens = llm_api.context.token_count_prompt(prompt);
 			if(total_tokens > model_config.max_tokens/2) {
 				std.print("compacting...");

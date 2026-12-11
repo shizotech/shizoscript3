@@ -25,6 +25,14 @@ TESTED WITH VLLM ONLY
 Test: `shz openai_compact_selftest.shio` (message surgery + a real `openai_api` against a fake
 server with a 2000 token context).
 
+## Token count before a task (`token_estimate`, 2026-12-11)
+
+The miniagent checks before every task whether the history needs compaction. `token_count_prompt` asks the server
+(a request with the whole prompt and `max_tokens` 1): on a server without a prefix cache that is a second evaluation
+of the whole prompt (measured on a llama.cpp-like server: 71k tokens, 70 s) before the first answer. `token_estimate`
+gives an upper bound without a request (the characters of the body and the prompt, two per token); only when that is
+past half the context the exact count is asked. A context class without `token_estimate` is counted as before.
+
 ## Retries (`openai_api.ask` / `task`)
 
 A pass that brings nothing back (no text, no reasoning, no tool call) is retried with a doubling wait (1 s, 2 s, 4 s
