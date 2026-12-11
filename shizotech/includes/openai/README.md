@@ -24,3 +24,11 @@ TESTED WITH VLLM ONLY
 
 Test: `shz openai_compact_selftest.shio` (message surgery + a real `openai_api` against a fake
 server with a 2000 token context).
+
+## Retries (`openai_api.ask` / `task`)
+
+A pass that brings nothing back (no text, no reasoning, no tool call) is retried with a doubling wait (1 s, 2 s, 4 s
+... 30 s). After `max_empty_tries` (8) such passes in a row, or the same server error three times in a row (e.g. a 400
+"the request exceeds the available context size", no credit), `ask()` / `task()` give up with `std.error` and return
+what they have; `stream.last_error` holds the server's message. `max_empty_tries = 0` retries without end, as before
+(2026-12-11: an Orga-Bot with a 10k-context local model sent 1227 refused requests in 20 minutes).
