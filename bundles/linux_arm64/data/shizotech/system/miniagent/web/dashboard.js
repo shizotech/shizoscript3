@@ -119,6 +119,7 @@ function toast(message, kind = 'info', timeout = 4200) {
   const box = $('toasts');
   const t = el('div', 'toast ' + kind, String(message || ''));
   box.appendChild(t);
+  while (box.children.length > 6) box.children[0].remove();
   setTimeout(() => {
     t.style.opacity = '0';
     t.style.transform = 'translateX(18px)';
@@ -356,7 +357,14 @@ function applyLive(id, snap) {
         // that another page or a gateway continued) the feed brings it back to life
         if (!state.stream && state.session.status !== live.status) {
           state.session.status = live.status;
-          if (isActive(live.status)) reloadSession();
+          if (isActive(live.status)) {
+            // the feed says the session runs again (a gateway or the scheduler started
+            // a new turn). Keep the transcript in the pane and take the new events from
+            // the stream; a full reload of chat.json is not needed.
+            renderSessionHeader();
+            renderTree();
+            openStream();
+          }
         }
       }
     }
@@ -670,6 +678,9 @@ const chat = {
 
 const SYSTEM_MARKS = ['<---SYTEM MESSAGE--->', '<!---SYTEM MESSAGE---!>'];
 const PAGE_ITEMS = 160;
+const CHAT_MAX = PAGE_ITEMS * 2;      // drawn at the bottom; older finished items wait in chat.earlier
+const CHAT_HARD_MAX = PAGE_ITEMS * 6; // even far from the bottom the pane never grows past this
+const EARLIER_MAX = 800;              // kept for "Show earlier"; older items are dropped
 
 function chatBox() { return $('chatMessages'); }
 
@@ -708,7 +719,30 @@ function appendMsg(node, before) {
   if (empty) empty.remove();
   if (before) chatBox().insertBefore(node, before);
   else chatBox().appendChild(node);
+  if (!before) trimChat();
   return node;
+}
+
+/* Keep the drawn chat bounded: a turn can stream for hours and append hundreds of
+ * items. At the bottom the oldest finished ones move to `chat.earlier`; the pane
+ * keeps at most CHAT_MAX items. Items above the pane are not drawn until asked for. */
+function trimChat() {
+  const box = chatBox();
+  const msgs = Array.from(box.querySelectorAll(':scope > .msg'));
+  const limit = chat.stick ? CHAT_MAX : CHAT_HARD_MAX;
+  if (msgs.length <= limit) return;
+  while (msgs.length > limit) {
+    const oldest = msgs[0];
+    if (!oldest._item) break;
+    if (oldest === chat.textEl || oldest === chat.reasonEl) break;
+    if (oldest._tool && oldest._tool.state === 'running') break;
+    chat.earlier.push(oldest._item);
+    oldest.remove();
+    msgs.shift();
+  }
+  if (chat.earlier.length > EARLIER_MAX) chat.earlier.splice(0, chat.earlier.length - EARLIER_MAX);
+  drawEarlierButton();
+  if (chat.stick) box.scrollTop = box.scrollHeight;
 }
 
 function endRun() {           // what follows starts a new text / reasoning block
@@ -724,6 +758,7 @@ function addUser(text, before) {
   const m = el('div', 'msg user');
   m.innerHTML = '<div class="msg-label"><span>You</span></div><div class="msg-body"></div>';
   m.lastChild.textContent = text;
+  m._item = { kind: 'user', text };
   return appendMsg(m, before);
 }
 
@@ -731,6 +766,7 @@ function makeText(text, before) {
   const m = el('div', 'msg agent');
   m.innerHTML = '<div class="msg-label"><span>Agent</span></div><div class="msg-body"></div>';
   m.lastChild.innerHTML = mdRender(text);
+  m._item = { kind: 'text', text: String(text || '') };
   return appendMsg(m, before);
 }
 
@@ -742,6 +778,7 @@ function addTextDelta(text) {
     chat.textRaw = '';
   }
   chat.textRaw += text;
+  if (chat.textEl && chat.textEl._item) chat.textEl._item.text = chat.textRaw;
   // markdown of the whole block again per token is quadratic: draw at most every 70 ms
   if (!chat.textTimer) chat.textTimer = setTimeout(flushText, 70);
 }
@@ -749,6 +786,7 @@ function addTextDelta(text) {
 function flushText() {
   if (chat.textTimer) { clearTimeout(chat.textTimer); chat.textTimer = 0; }
   if (chat.textEl) {
+    if (chat.textEl._item) chat.textEl._item.text = chat.textRaw;
     chat.textEl.lastChild.innerHTML = mdRender(chat.textRaw);
     scrollChat();
   }
@@ -778,6 +816,7 @@ function makeReasoning(text, before, live) {
     '<div class="detail-body"></div>';
   m._kind = 'reasoning';
   m._text = text || '';
+  m._item = { kind: 'reasoning', text: m._text };
   paintReasoning(m);
   return appendMsg(m, before);
 }
@@ -794,6 +833,7 @@ function addReasoningDelta(text) {
   chat.textEl = null; chat.textRaw = '';
   if (!chat.reasonEl) chat.reasonEl = makeReasoning('', null, true);
   chat.reasonEl._text += text;
+  if (chat.reasonEl._item) chat.reasonEl._item.text = chat.reasonEl._text;
   if (!chat.reasonEl._raf) {
     const m = chat.reasonEl;
     m._raf = requestAnimationFrame(() => { m._raf = 0; paintReasoning(m); scrollChat(); });
@@ -847,7 +887,8 @@ function makeTool(t, before) {
     '</button>' +
     '<div class="detail-body"></div>';
   m._kind = 'tool';
-  m._tool = Object.assign({ state: 'running' }, t, { args: cleanArgs(t.args) });
+  m._tool = Object.assign({ kind: 'tool', state: 'running' }, t, { args: cleanArgs(t.args) });
+  m._item = m._tool;
   paintTool(m);
   return appendMsg(m, before);
 }
@@ -958,6 +999,7 @@ function addReport(text, status, before) {
   const label = st === 'failed' ? 'Failed' : st === 'question' ? 'Question' : st === 'stopped' ? 'Stopped' : 'Report';
   const m = el('div', 'msg report' + cls);
   m.innerHTML = '<div class="msg-label"><span>' + label + '</span></div><div class="msg-body">' + mdRender(text) + '</div>';
+  m._item = { kind: 'report', text: String(text || ''), status: st };
   return appendMsg(m, before);
 }
 
@@ -966,13 +1008,16 @@ function addError(text, before) {
   const m = el('div', 'msg error');
   m.innerHTML = '<div class="msg-label"><span>Error</span></div><div class="msg-body"></div>';
   m.lastChild.textContent = text;
+  m._item = { kind: 'error', text: String(text || '') };
   return appendMsg(m, before);
 }
 
 function addNotice(text, before) {
   if (!text) return null;
   if (!before) endRun();
-  return appendMsg(el('div', 'msg notice', text), before);
+  const m = el('div', 'msg notice', text);
+  m._item = { kind: 'notice', text: String(text) };
+  return appendMsg(m, before);
 }
 
 /* one item of a transcript (not streamed) */
@@ -1085,9 +1130,11 @@ function renderSession(session) {
 
   if (!items.length) { renderChatEmpty(); return; }
 
-  // a long transcript: the newest part now, the rest on request
-  chat.earlier = items.length > PAGE_ITEMS ? items.slice(0, items.length - PAGE_ITEMS) : [];
-  const shown = items.slice(chat.earlier.length);
+  // a long transcript: the newest part now, the rest on request (only the latest
+  // EARLIER_MAX old items are kept in memory; older ones come from a fresh reload)
+  const start = Math.max(0, items.length - PAGE_ITEMS - EARLIER_MAX);
+  chat.earlier = items.length > PAGE_ITEMS ? items.slice(start, items.length - PAGE_ITEMS) : [];
+  const shown = items.slice(items.length - PAGE_ITEMS);
   drawEarlierButton();
   shown.forEach((it) => drawItem(it));
 
@@ -1109,7 +1156,7 @@ function drawEarlierButton() {
   const old = chatBox().querySelector(':scope > .earlier');
   if (old) old.remove();
   if (!chat.earlier.length) return;
-  const b = el('button', 'btn btn-small btn-ghost earlier', 'Show ' + Math.min(PAGE_ITEMS, chat.earlier.length) + ' earlier items (' + chat.earlier.length + ' more)');
+  const b = el('button', 'btn btn-small btn-ghost earlier', 'Show ' + Math.min(PAGE_ITEMS, chat.earlier.length) + ' earlier items (' + chat.earlier.length + ' kept)');
   b.dataset.act = 'earlier';
   b.style.alignSelf = 'center';
   chatBox().insertBefore(b, chatBox().firstChild);
@@ -1124,6 +1171,8 @@ function showEarlier() {
   take.forEach((it) => drawItem(it, anchor));
   drawEarlierButton();
   box.scrollTop += box.scrollHeight - before;
+  chat.stick = nearBottom();
+  if (!chat.stick) $('btnScrollDown').classList.remove('hidden');
 }
 
 /* ── a session: open, stream ── */
