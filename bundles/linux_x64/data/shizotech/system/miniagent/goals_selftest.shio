@@ -256,7 +256,7 @@ mv = move_space.move("github-issue-resolution", "active");
 check("move template goal to active", mv.ok && mv.to == "active", std.string(mv));
 check("init does not recreate a moved goal", move_space.init(TEMPLATE).size() == 0 && !fileio.exists(ROOT + "/init_move_test/goals/proposed/github-issue-resolution"), "");
 check("find prefers the active folder", move_space.find("github-issue-resolution").status == "active", "");
-check("folders lists the five template goals once", move_space.folders().size() == 5, std.string(move_space.folders().size()));
+check("folders collapses duplicate ids to the scheduler's last-wins copy", move_space.folders().size() == 5, std.string(move_space.folders().size())); // the template has five proposed goals
 dup_dir = ROOT + "/init_move_test/goals/proposed/github-issue-resolution";
 goal_mkdir(dup_dir);
 fileio.write_text(dup_dir + "/goal.md", goal_read(TEMPLATE + "/goals/proposed/github-issue-resolution/goal.md"));
