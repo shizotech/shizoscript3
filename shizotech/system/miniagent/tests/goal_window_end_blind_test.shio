@@ -7,7 +7,7 @@
 //  throw-away tree below std.user_path()/miniagent; no model or network is used.
 // ═════════════════════════════════════════════════════════════════════════════
 
-#include "goal_engine"
+#include "../goal_engine"
 
 passed = 0;
 failed = 0;
