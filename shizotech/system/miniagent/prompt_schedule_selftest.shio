@@ -1,0 +1,166 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  prompt_schedule_selftest.shio — scheduled prompts (#1114)
+//
+//  Checks the PromptScheduler without a model or a subprocess: a stub manager
+//  records what was sent, a test clock moves the epoch seconds by hand.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "workspaces"
+
+passed = 0;
+failed = 0;
+
+check(cond, label) {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label);
+    }
+}
+
+TEST_NOW = 1000000;
+
+class StubWorkspace {
+    id = "ws1";
+}
+
+class StubSession {
+    id = "s1";
+    workspace_id = "ws1";
+}
+
+class StubManager {
+    sent = [];
+    created = [];
+    session = None;
+    fail_send = false;
+    fail_create = false;
+
+    __init__() {
+        session = StubSession();
+    }
+
+    get_session(sid) {
+        if(sid == "s1")
+            return session;
+        return None;
+    }
+
+    send_prompt(sid, prompt, reasoning_effort = None) {
+        if(fail_send)
+            return [ok = false, error = "send failed"];
+        sent.push_back([sid = sid, prompt = prompt, effort = reasoning_effort]);
+        return [ok = true, session = [id = sid, status = "running"]];
+    }
+
+    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "") {
+        if(fail_create)
+            return [ok = false, error = "create failed"];
+        created.push_back([workspace_id = workspace_id, title = title, mode = mode, prompt = prompt, role = role, effort = reasoning_effort, origin = origin]);
+        return [ok = true, session = [id = "spawned-" + std.string(created.size()), title = title]];
+    }
+}
+
+find_prompt(ps, id) {
+    for(rec : ps.overview()) {
+        if(ws_str(rec.id) == id)
+            return rec;
+    }
+    return None;
+}
+
+test_root = fileio.absolute_path(std.user_path() + "/miniagent/prompt_schedule_selftest_" + std.random_hash(8));
+
+if(fileio.exists(test_root))
+    fileio.remove(test_root);
+
+fileio.mkdir(test_root);
+
+manager = StubManager();
+ws = StubWorkspace();
+ps = PromptScheduler(ws, manager, test_root, false);
+ps.clock = []() { return TEST_NOW; };
+
+rec = ps.add("write a later report", TEST_NOW + 3600, "s1", "normal", "Later", "high");
+check(!std.is_none(rec) && rec.status == "pending", "add stores a pending prompt");
+check(fileio.exists(test_root + "/scheduled_prompts.json"), "prompt list is persisted");
+check(std.is_none(ps.add("   ", TEST_NOW + 60)), "an empty prompt is refused");
+
+check(ps.tick() == 0, "tick before due fires nothing");
+check(manager.sent.size() == 0 && manager.created.size() == 0, "nothing sent before due");
+
+TEST_NOW = TEST_NOW + 3600;
+check(ps.tick() == 1, "tick at due fires once");
+check(manager.sent.size() == 1 && manager.sent[0].sid == "s1" && manager.sent[0].prompt == "write a later report" && manager.sent[0].effort == "high", "the existing session receives prompt and effort");
+check(manager.created.size() == 0, "no new session when the target session exists");
+check(find_prompt(ps, rec.id).status == "sent", "the record is marked sent");
+check(ps.tick() == 0, "a sent prompt fires only once");
+
+reload = PromptScheduler(ws, manager, test_root, false);
+reload.clock = []() { return TEST_NOW; };
+check(reload.overview().size() == 1 && reload.overview()[0].status == "sent", "the sent record survives a reload");
+
+// no session id: a fresh session with origin "schedule"
+rec2 = ps.add("fresh task", TEST_NOW + 60, "", "goal", "Fresh", "low");
+check(ps.tick() == 0, "the fresh prompt is not due yet");
+TEST_NOW = TEST_NOW + 60;
+check(ps.tick() == 1, "the fresh prompt fires at its due time");
+check(manager.created.size() == 1 && manager.created[0].workspace_id == "ws1" && manager.created[0].origin == "schedule" && manager.created[0].mode == "goal" && manager.created[0].effort == "low", "a fresh prompt starts a session with origin schedule");
+check(manager.sent.size() == 1, "the fresh prompt does not touch the existing session");
+check(find_prompt(ps, rec2.id).status == "sent" && find_prompt(ps, rec2.id).session_id == "spawned-1", "the fresh prompt records its spawned session");
+
+// session id of another workspace: falls back to a new session
+manager.session.workspace_id = "ws2";
+rec3 = ps.add("from elsewhere", TEST_NOW + 10, "s1");
+TEST_NOW = TEST_NOW + 10;
+ps.tick();
+check(manager.created.size() == 2 && manager.sent.size() == 1, "a session of another workspace gets a new session");
+manager.session.workspace_id = "ws1";
+
+// cancel
+rec4 = ps.add("cancel me", TEST_NOW + 100);
+cancelled = ps.cancel(rec4.id);
+check(!std.is_none(cancelled) && cancelled.status == "cancelled", "cancel marks the prompt cancelled");
+check(std.is_none(ps.cancel(rec4.id)), "cancelling twice is refused");
+check(std.is_none(ps.cancel("sp-unknown")), "cancelling an unknown prompt is refused");
+TEST_NOW = TEST_NOW + 100;
+check(ps.tick() == 0, "a cancelled prompt does not fire");
+check(find_prompt(ps, rec4.id).status == "cancelled", "the cancelled record survives the tick");
+
+// restart catch-up: an overdue prompt fires once when a scheduler loads it
+before_created = manager.created.size();
+rec5 = ps.add("overdue after restart", TEST_NOW - 50);
+TEST_NOW = TEST_NOW + 1;
+restarted = PromptScheduler(ws, manager, test_root, false);
+restarted.clock = []() { return TEST_NOW; };
+check(restarted.tick() == 1, "a restart fires an overdue pending prompt");
+check(manager.created.size() == before_created + 1, "the overdue prompt started its session");
+check(restarted.tick() == 0, "the catch-up fires only once");
+check(find_prompt(restarted, rec5.id).status == "sent", "the overdue prompt is marked sent");
+
+// a failed start records the failure without retrying forever
+manager.fail_create = true;
+rec6 = ps.add("will fail", TEST_NOW - 10);
+ps.tick();
+failed_rec = find_prompt(ps, rec6.id);
+check(failed_rec.status == "failed" && failed_rec.error == "create failed", "a failed start marks the prompt failed with its error");
+check(ps.tick() == 0, "a failed prompt is not attempted again");
+manager.fail_create = false;
+
+data = fileio.read_json(test_root + "/scheduled_prompts.json", true);
+check(std.is_list(data) && data.size() >= 6, "the prompt list file holds every record");
+
+if(fileio.exists(test_root))
+    fileio.remove(test_root);
+
+std.print("prompt_schedule_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+
+std.print("PASSED");
+std.exitprocess(0);

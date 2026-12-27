@@ -2552,6 +2552,266 @@ class SessionManager {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  PromptScheduler — prompts the web interface schedules for a later time
+//
+//  A prompt written in the dashboard can carry a `due` epoch second instead
+//  of being sent now (#1114). Each workspace keeps its pending prompts in
+//  <path>/.megamind/scheduled_prompts.json and fires them when the clock
+//  reaches `due`: into the given session when it still belongs to the
+//  workspace (the conversation continues), otherwise as a new session
+//  (origin "schedule"). A restart fires every overdue prompt once when the
+//  scheduler starts; `cancel` removes a pending one.
+// ═══════════════════════════════════════════════════════════════════════════
+
+class PromptScheduler {
+    workspace = None;
+    workspace_id = "";
+    manager = None;
+    path = "";
+    items = [];        // id -> record
+    running = false;
+    wake_now = false;
+    thread = None;
+    clock = None;      // test hook: a function returning epoch seconds
+    tick_ms = 100;
+    kept_done = 20;
+
+    __init__(_workspace, _manager, _dir, _start = true) {
+        workspace = _workspace;
+        workspace_id = ws_str(_workspace ? _workspace.id : "");
+        manager = _manager;
+        path = ws_str(_dir) + "/scheduled_prompts.json";
+        items = [];
+        running = false;
+        wake_now = false;
+        thread = None;
+        clock = None;
+
+        load();
+
+        if(_start)
+            start();
+    }
+
+    __deinit__() {
+        stop();
+    }
+
+    now() {
+        if(clock)
+            return clock();
+        return gt_now();
+    }
+
+    load() {
+        items = [];
+
+        if(!fileio.exists(path))
+            return;
+
+        try {
+            data = fileio.read_json(path, true);
+
+            if(std.is_list(data)) {
+                for(rec : data) {
+                    if(std.is_json(rec) && ws_str(rec.id))
+                        items[ws_str(rec.id)] = rec;
+                }
+            }
+        } catch(e) {
+            std.error("[workspaces] scheduled prompts load failed: ", e);
+        }
+    }
+
+    save() {
+        try {
+            fileio.mkdir(fileio.file_dir(path));
+            out = [];
+            for(k, rec : items)
+                out.push_back(rec);
+            fileio.write_json(path, out, true, true);
+        } catch(e) {
+            std.error("[workspaces] scheduled prompts save failed: ", e);
+        }
+    }
+
+    overview() {
+        out = [];
+        for(k, rec : items)
+            out.push_back(rec);
+        return out;
+    }
+
+    signature() {
+        out = "";
+        for(k, rec : items)
+            out += ws_str(rec.id) + ":" + ws_str(rec.status) + ":" + std.string(rec.due) + ";";
+        return out;
+    }
+
+    trim() {
+        done = 0;
+        for(k, rec : items) {
+            if(ws_str(rec.status) != "pending")
+                done++;
+        }
+
+        if(done <= kept_done)
+            return;
+
+        excess = done - kept_done;
+        drop = [];
+        for(k, rec : items) {
+            if(excess <= 0)
+                break;
+            if(ws_str(rec.status) != "pending") {
+                drop.push_back(k);
+                excess--;
+            }
+        }
+        for(k : drop)
+            items.erase(k);
+    }
+
+    add(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium") {
+        prompt = ws_str(prompt).strip();
+        if(!prompt)
+            return None;
+
+        due = std.float(std.string(due));
+        rec = [
+            id = "sp-" + std.random_hash(6),
+            prompt = prompt,
+            due = due,
+            created = now(),
+            session_id = ws_str(session_id),
+            mode = ws_str(mode, "normal"),
+            title = ws_str(title),
+            reasoning_effort = ws_str(reasoning_effort, "medium").lowercase(),
+            status = "pending",
+        ];
+
+        items[ws_str(rec.id)] = rec;
+        trim();
+        save();
+        wake_now = true;
+        return rec;
+    }
+
+    cancel(id) {
+        id = ws_str(id);
+        if(!items.has(id))
+            return None;
+
+        rec = items[id];
+        if(ws_str(rec.status) != "pending")
+            return None;
+
+        rec.status = "cancelled";
+        rec.cancelled_at = now();
+        save();
+        wake_now = true;
+        return rec;
+    }
+
+    fire(rec) {
+        n = now();
+        sid = ws_str(rec.session_id);
+        effort = ws_str(rec.reasoning_effort, "medium");
+        sent = false;
+
+        if(sid) {
+            try {
+                s = manager.get_session(sid);
+
+                if(s && ws_str(s.workspace_id) == workspace_id) {
+                    res = manager.send_prompt(sid, rec.prompt, effort);
+                    if(std.is_json(res) && res.ok)
+                        sent = true;
+                }
+            } catch(e) {}
+        }
+
+        if(!sent) {
+            try {
+                res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule");
+                if(std.is_json(res) && res.ok) {
+                    sent = true;
+                    rec.session_id = ws_str(res.session.id);
+                } else if(std.is_json(res)) {
+                    rec.error = ws_str(res.error, "failed");
+                } else {
+                    rec.error = "no session";
+                }
+            } catch(e) {
+                rec.error = ws_str(e);
+            }
+        }
+
+        rec.status = sent ? "sent" : "failed";
+        rec.fired_at = n;
+    }
+
+    tick() {
+        n = now();
+        fired = 0;
+
+        for(k, rec : items) {
+            if(ws_str(rec.status) != "pending")
+                continue;
+            if(std.float(std.string(rec.due)) > n)
+                continue;
+
+            rev = rec.copy();
+            fire(rev);
+            items[k] = rev;
+            fired++;
+        }
+
+        if(fired)
+            save();
+
+        return fired;
+    }
+
+    start() {
+        if(running)
+            return;
+        running = true;
+        thread = std.thread([this]() { this.loop(); });
+        thread.run();
+    }
+
+    stop() {
+        running = false;
+
+        if(thread) {
+            try { thread.join(); } catch(e) {}
+            thread = None;
+        }
+    }
+
+    loop() {
+        for(running) {
+            wake_now = false;
+
+            try {
+                tick();
+            }
+            catch(e) {
+                std.error("[workspaces] scheduled prompt tick failed: ", e);
+            }
+
+            slept = 0;
+            for(running && !wake_now && slept < tick_ms) {
+                std.sleep(50);
+                slept += 50;
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  Workspace — one task executor, its scheduler and architecture board
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -2564,6 +2824,7 @@ class Workspace {
     manager = None;
     scheduler = None;
     board = None;
+    prompts = None;
     cfg_spec = "";
     token = "";
 
@@ -2579,6 +2840,7 @@ class Workspace {
         parent = ws_str(record.parent);
         scheduler = None;
         board = None;
+        prompts = None;
 
         // The synthetic root is a container; it has no project scheduler and no
         // .agentspace. The node's own scheduler is attached later by Node.
@@ -2601,6 +2863,13 @@ class Workspace {
             } catch(e) {
                 std.error("[workspaces] architecture board failed: ", e);
                 board = None;
+            }
+
+            try {
+                prompts = PromptScheduler(this, manager, path + "/.megamind", true);
+            } catch(e) {
+                std.error("[workspaces] prompt scheduler failed: ", e);
+                prompts = None;
             }
         }
     }
@@ -2658,6 +2927,30 @@ res = manager.create_session(id, ws_str(name), "normal", ws_str(goal), role, "me
         }
     }
 
+    scheduled_prompts() {
+        if(!prompts)
+            return [];
+
+        try {
+            return prompts.overview();
+        } catch(e) {
+            std.error("[workspaces] scheduled prompts failed: ", e);
+            return [];
+        }
+    }
+
+    add_scheduled_prompt(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium") {
+        if(!prompts)
+            return None;
+        return prompts.add(prompt, due, session_id, mode, title, reasoning_effort);
+    }
+
+    cancel_scheduled_prompt(id) {
+        if(!prompts)
+            return None;
+        return prompts.cancel(id);
+    }
+
     add_task_finished_listener(cb, owner = "") {
         manager.add_task_finished_listener(cb, owner);
     }
@@ -2705,6 +2998,12 @@ res = manager.create_session(id, ws_str(name), "normal", ws_str(goal), role, "me
             stopped++;
         }
 
+        if(prompts) {
+            try { prompts.stop(); } catch(e) {}
+            prompts = None;
+            stopped++;
+        }
+
         stopped += manager.stop_workspace(id);
 
         return stopped;
@@ -2716,6 +3015,9 @@ res = manager.create_session(id, ws_str(name), "normal", ws_str(goal), role, "me
         }
         if(board) {
             try { board.stop(); } catch(e) {}
+        }
+        if(prompts) {
+            try { prompts.stop(); } catch(e) {}
         }
     }
 }
@@ -2830,6 +3132,11 @@ class LiveFeed {
 
             if(sch)
                 sig = std.string(sch.overview());
+
+            w = registry.get(id);
+
+            if(w && w.prompts)
+                sig += "|prompts:" + std.string(w.prompts.signature());
         } catch(e) {
             sig = "error: " + ws_str(e);
         }
@@ -3353,6 +3660,7 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
                 name = w.name,
                 goals = goals,
                 sessions = ctx.manager.host_tasks(w.id),
+                scheduled_prompts = w.prompts ? w.prompts.overview() : [],
             ]);
         }
 
@@ -3470,12 +3778,15 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             }
         }
 
+        wp = ctx.get(workspace_id);
+
         return node_api_ok([
             workspace = w,
             sessions = ctx.manager.list_sessions(workspace_id),
             architecture = architecture,
             goals = goals,
             tasks = ctx.manager.host_tasks(workspace_id),
+            scheduled_prompts = wp ? wp.scheduled_prompts() : [],
         ]);
     });
 
@@ -3537,6 +3848,80 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             return node_api_err(res.error, 409);
 
         return node_api_ok(res.session);
+    });
+
+    // ── scheduled prompt routes: prompts the web interface sends later (#1114)
+    server.route("GET", "^/api/workspaces/([0-9a-zA-Z_-]+)/scheduled-prompts$", [ctx, token](req, writer) {
+        if(!node_api_authorized(req, token))
+            return node_api_err("Unauthorized", 401);
+
+        workspace_id = std.string(req.matches[0]);
+        w = ctx.get(workspace_id);
+
+        if(!w)
+            return node_api_err("unknown workspace", 404);
+
+        return node_api_ok([scheduled_prompts = w.scheduled_prompts()]);
+    });
+
+    server.route("POST", "^/api/workspaces/([0-9a-zA-Z_-]+)/scheduled-prompts$", [ctx, token](req, writer) {
+        if(!node_api_authorized(req, token))
+            return node_api_err("Unauthorized", 401);
+
+        workspace_id = std.string(req.matches[0]);
+        w = ctx.get(workspace_id);
+
+        if(!w)
+            return node_api_err("unknown workspace", 404);
+
+        if(!w.prompts)
+            return node_api_err("scheduled prompts unavailable", 409);
+
+        body = node_api_body(req);
+
+        if(std.is_none(body))
+            return node_api_err("Invalid request body");
+
+        prompt = node_api_get(body, "prompt");
+
+        if(prompt.strip().empty())
+            return node_api_err("Missing 'prompt'");
+
+        due_text = node_api_get(body, "due");
+
+        if(due_text.strip().empty())
+            return node_api_err("Missing 'due'");
+
+        due = std.float(due_text);
+
+        if(due <= 0)
+            return node_api_err("Invalid 'due' epoch seconds");
+
+        rec = w.add_scheduled_prompt(prompt, due, node_api_get(body, "session_id"), node_api_get(body, "mode", "normal"), node_api_get(body, "title"), node_api_get(body, "reasoning_effort", "medium"));
+
+        if(!rec)
+            return node_api_err("could not schedule the prompt");
+
+        return node_api_ok([scheduled_prompt = rec]);
+    });
+
+    server.route("DELETE", "^/api/workspaces/([0-9a-zA-Z_-]+)/scheduled-prompts/([0-9a-zA-Z_-]+)$", [ctx, token](req, writer) {
+        if(!node_api_authorized(req, token))
+            return node_api_err("Unauthorized", 401);
+
+        workspace_id = std.string(req.matches[0]);
+        prompt_id = std.string(req.matches[1]);
+        w = ctx.get(workspace_id);
+
+        if(!w)
+            return node_api_err("unknown workspace", 404);
+
+        rec = w.cancel_scheduled_prompt(prompt_id);
+
+        if(!rec)
+            return node_api_err("unknown scheduled prompt", 404);
+
+        return node_api_ok([cancelled = ws_str(rec.id)]);
     });
 
     // ── architecture routes ────────────────────────────────────────────────
@@ -3700,10 +4085,13 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             }
         }
 
+        wp = ctx.get(workspace_id);
+
         return node_api_ok([
             goals = goals,
             sessions = ctx.manager.host_tasks(workspace_id),
             templates = templates,
+            scheduled_prompts = wp ? wp.scheduled_prompts() : [],
         ]);
     });
 

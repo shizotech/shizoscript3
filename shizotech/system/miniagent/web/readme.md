@@ -130,3 +130,7 @@ because the dashboard's Architecture tab embeds `architecture/index.html`.
   stopped during its run." is the old compaction bug, not an intentional stop.
 
 * A goal with `dry_run: true` says so on its card in the Tasks tab ("Dry run: the prompt is written to history.md, no worker starts"). **Activate** / **Resume** clears that policy (through `clear_dry_run: "yes"` on the status route) before moving it to active; the scheduler then dispatches a worker instead of writing only a prompt to `history.md`.* A task/session accepted while every session slot is busy is shown in the **Queued** section of the Tasks tab; it starts FIFO when a slot frees, and the section label says it is waiting for a free session.
+
+## Scheduled prompts (#1114)
+
+The composer has a Schedule button (`#btnSchedulePrompt`): it opens a dialog to pick "in N hours" or a date and time (local). The prompt is POSTed to `/api/workspaces/<id>/scheduled-prompts` with `due` (epoch seconds) and the session id; the workspace's `PromptScheduler` persists pending prompts in `<workspace>/.megamind/scheduled_prompts.json` and sends them when the clock reaches `due` (into the session if it still exists, otherwise as a new session with origin `schedule`). Pending prompts show in the Tasks tab under Scheduled with a Cancel action (`DELETE /api/workspaces/<id>/scheduled-prompts/<prompt_id>`); a restart fires overdue prompts once.

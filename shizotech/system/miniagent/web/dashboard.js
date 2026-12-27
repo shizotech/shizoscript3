@@ -1394,6 +1394,7 @@ function renderSessionHeader() {
   const modeButtons = document.querySelectorAll('#modeToggle button');
   $('promptInput').disabled = !hasWs;
   $('btnSendPrompt').disabled = !hasWs;
+  $('btnSchedulePrompt').disabled = !hasWs;
 
   if (!s) {
     setText($('sessionTitleEl'), hasWs ? 'New session' : 'No workspace selected');
@@ -1461,6 +1462,62 @@ async function sendPrompt() {
     toast('The prompt was not sent: ' + e.message, 'error');
   } finally {
     renderSessionHeader();
+  }
+}
+
+/* ── scheduled prompts (#1114): send the composer text at a later time ── */
+function scheduleDueAt() {
+  const pick = String($('scheduleWhen').value || '1');
+  if (pick === 'custom') {
+    const t = $('scheduleAt').value;
+    if (!t) return 0;
+    const ms = new Date(t).getTime();
+    return ms > 0 ? Math.floor(ms / 1000) : 0;
+  }
+  return Math.floor(Date.now() / 1000) + (Number(pick) || 1) * 3600;
+}
+
+function updateScheduleAt() {
+  $('scheduleAt').disabled = String($('scheduleWhen').value || '1') !== 'custom';
+}
+
+function openScheduleDialog() {
+  if (!state.sel.node || !state.sel.ws) return;
+  if (!$('promptInput').value.trim()) {
+    toast('Write a prompt first, then schedule it.', 'warn');
+    $('promptInput').focus();
+    return;
+  }
+  setText($('scheduleSummary'), 'The prompt is sent later ' + (state.session ? 'into the open session.' : 'as a new session.'));
+  $('scheduleAt').value = '';
+  updateScheduleAt();
+  openDialog('scheduleDialog');
+}
+
+async function submitSchedule(e) {
+  e.preventDefault();
+  const text = $('promptInput').value.trim();
+  if (!text || !state.sel.node || !state.sel.ws) { toast('Nothing to schedule.', 'warn'); return; }
+  const due = scheduleDueAt();
+  if (!due) { toast('Pick a time for the prompt.', 'warn'); return; }
+  if (due <= Math.floor(Date.now() / 1000)) { toast('That time is already past.', 'warn'); return; }
+  const nodeId = state.sel.node;
+  const wsId = state.sel.ws;
+  const effort = $('reasoningEffort').value;
+  try {
+    await api(nodeId).post('/api/workspaces/' + enc(wsId) + '/scheduled-prompts', {
+      prompt: text,
+      due,
+      session_id: state.session ? state.session.id : '',
+      mode: state.composerMode,
+      reasoning_effort: effort,
+    });
+    $('promptInput').value = '';
+    closeDialog('scheduleDialog');
+    toast('The prompt is scheduled for ' + new Date(due * 1000).toLocaleString() + '.', 'success');
+    if (state.view === 'workspace' && state.tab === 'tasks') loadTasks();
+  } catch (err) {
+    toast('Could not schedule the prompt: ' + err.message, 'error');
   }
 }
 
@@ -1696,6 +1753,20 @@ function sessionCard(s, nodeId, wsId) {
   return { key: 's:' + nodeId + ':' + wsId + ':' + id, section, html };
 }
 
+function scheduledPromptCard(p, nodeId, wsId) {
+  const due = Number(p.due) || 0;
+  const when = due ? new Date(due * 1000).toLocaleString() : '';
+  const title = p.title || clip(oneLine(String(p.prompt || '')), 48) || 'Prompt';
+  const data = ' data-node="' + esc(nodeId) + '" data-ws="' + esc(wsId) + '" data-prompt="' + esc(p.id) + '"';
+  const html =
+    '<div class="task-top"><div class="task-name">' + esc(title) + '</div>' +
+      '<span class="task-state scheduled">scheduled prompt</span></div>' +
+    '<div class="task-line">' + icon('clock') + ' ' + esc(when) + '</div>' +
+    '<div class="task-report">' + esc(clip(String(p.prompt || ''), 400)) + '</div>' +
+    '<div class="task-actions"><button class="btn btn-small btn-danger" data-act="prompt-cancel"' + data + '>Cancel</button></div>';
+  return { key: 'p:' + nodeId + ':' + wsId + ':' + p.id, section: 'scheduled', html };
+}
+
 const TASK_SECTIONS = [
   ['running', 'Running now'],
   ['queued', 'Queued — waiting for a free session'],
@@ -1716,6 +1787,9 @@ function taskCards(data, nodeId, wsId) {
     if (goalTasks.has(taskIdOf(s)) && (truthy(s.active) || String(s.state) === 'question')) return;
     cards.push(sessionCard(s, nodeId, wsId));
   });
+  arr(data && data.scheduled_prompts)
+    .filter((p) => p && typeof p === 'object' && String(p.status || '') === 'pending')
+    .forEach((p) => cards.push(scheduledPromptCard(p, nodeId, wsId)));
   return cards;
 }
 
@@ -1823,6 +1897,8 @@ async function taskAction(btn) {
     } else if (act === 'goal-delete') {
       if (!window.confirm('Delete the goal "' + btn.dataset.goal + '"? Its open runs are stopped; project files stay.')) { btn.disabled = false; return; }
       await a.del('/api/workspaces/' + enc(wsId) + '/goals/' + enc(btn.dataset.goal));
+    } else if (act === 'prompt-cancel') {
+      await a.del('/api/workspaces/' + enc(wsId) + '/scheduled-prompts/' + enc(btn.dataset.prompt));
     } else if (act === 'task-stop') {
       await a.del('/api/workspaces/' + enc(wsId) + '/tasks/' + enc(btn.dataset.session));
     }
@@ -2117,6 +2193,9 @@ function bindEvents() {
   $('reasoningEffort').addEventListener('change', (e) => setEffort(e.target.value));
   $('btnStopSession').addEventListener('click', stopSession);
   $('btnSendPrompt').addEventListener('click', sendPrompt);
+  $('btnSchedulePrompt').addEventListener('click', openScheduleDialog);
+  $('scheduleForm').addEventListener('submit', submitSchedule);
+  $('scheduleWhen').addEventListener('change', updateScheduleAt);
   $('promptInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendPrompt(); }
   });
@@ -2156,7 +2235,7 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    ['detailDialog', 'workspaceDialog', 'settingsDialog'].some((id) => {
+    ['detailDialog', 'workspaceDialog', 'settingsDialog', 'scheduleDialog'].some((id) => {
       if ($(id).classList.contains('hidden')) return false;
       closeDialog(id);
       return true;

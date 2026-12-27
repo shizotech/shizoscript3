@@ -115,6 +115,9 @@
                   </select>
                 </label>
                 <span id="composerHint" class="composer-hint"></span>
+                <button id="btnSchedulePrompt" class="btn" title="Send this prompt later (scheduled)">
+                  <i class="fa-solid fa-clock"></i> Schedule
+                </button>
                 <button id="btnSendPrompt" class="btn btn-primary">
                   <i class="fa-solid fa-arrow-up"></i> Send
                 </button>
@@ -243,6 +246,36 @@
         <button id="btnSaveSettings" class="btn btn-primary">Save</button>
       </div>
     </div>
+  </div>
+
+  <!-- schedule prompt (#1114) -->
+  <div id="scheduleDialog" class="dialog-backdrop hidden">
+    <form id="scheduleForm" class="dialog">
+      <div class="dialog-head">
+        <h2><i class="fa-solid fa-clock"></i> Schedule prompt</h2>
+        <button type="button" class="btn-icon" data-close="scheduleDialog" title="Close"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="dialog-body">
+        <div id="scheduleSummary" class="form-hint"></div>
+        <label class="form-label" for="scheduleWhen">When</label>
+        <select id="scheduleWhen" aria-label="When to send the prompt">
+          <option value="1" selected>In 1 hour</option>
+          <option value="2">In 2 hours</option>
+          <option value="4">In 4 hours</option>
+          <option value="8">In 8 hours</option>
+          <option value="12">In 12 hours</option>
+          <option value="24">In 24 hours</option>
+          <option value="custom">At a date and time</option>
+        </select>
+        <label class="form-label" for="scheduleAt">Date and time <span class="optional">(local time)</span></label>
+        <input id="scheduleAt" type="datetime-local" autocomplete="off" />
+        <div class="form-hint">The node keeps the prompt and sends it at that time, even after a restart. A running turn receives it mid-turn.</div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn btn-ghost" data-close="scheduleDialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Schedule</button>
+      </div>
+    </form>
   </div>
 
   <!-- full text of a reasoning block / a tool call -->
