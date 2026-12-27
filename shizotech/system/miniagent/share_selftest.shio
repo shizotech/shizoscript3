@@ -1,0 +1,248 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  share_selftest.shio — shareable workspaces (#1110)
+//
+//  Unit checks of the share settings, sessions, login throttle/ban, accounts
+//  (with a stub hash), server-side workspace filtering and the registered route
+//  handlers (login gate, redirect, public filtering). No browser, no model.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "share"
+
+passed = 0;
+failed = 0;
+
+check(cond, label, info = "") {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label + "  " + std.string(info));
+    }
+}
+
+class StubWs {
+    id = "";
+    name = "";
+    __init__(_id, _name = "") { id = _id; name = _name; }
+}
+
+class StubManagerShare {
+    sessions = [];
+    max_sess = 2;
+    __init__(_sessions) { sessions = _sessions; max_sess = 2; }
+    list_sessions(wsid) {
+        out = [];
+        for(s : sessions) { if(s.workspace_id == wsid) out.push_back(s); }
+        return out;
+    }
+    host_tasks(wsid) { return list_sessions(wsid); }
+    max_sessions() { return max_sess; }
+}
+
+class StubRegistry {
+    ws = [];
+    manager = None;
+    __init__(_ws, _mgr = None) { ws = _ws; manager = _mgr; }
+    list() { return ws; }
+    record(id) {
+        for(w : ws) { if(w.id == id) return [id = w.id, name = w.name, path = "/tmp/" + w.id]; }
+        return None;
+    }
+    get(id) {
+        for(w : ws) { if(w.id == id) return w; }
+        return None;
+    }
+}
+
+class StubHost {
+    registry = None;
+    name = "Box";
+    cfg = None;
+    __init__(_reg) { registry = _reg; }
+    node_name() { return name; }
+}
+
+class StubHash {
+    hash_password(p) { return "hash:" + p; }
+    verify_password(p, stored) { return stored == "hash:" + p; }
+}
+
+class FakeHttp {
+    routes = [];
+    route(method, pattern, handler) { routes.push_back([method = method, pattern = pattern, handler = handler]); }
+    hash_password(p) { return "hash:" + p; }
+    verify_password(p, stored) { return stored == "hash:" + p; }
+    find(method, contains) {
+        for(r : routes) { if(r.method == method && r.pattern.find(contains) >= 0) return r; }
+        return None;
+    }
+}
+
+wsid = "selftest_share_" + std.random_hash(4);
+other = "selftest_other_" + std.random_hash(4);
+
+cfg = share_config_load(wsid);
+check(!cfg.enabled && cfg.token == "" && cfg.mode == "public", "defaults: disabled, public, no token");
+
+cfg.enabled = true;
+cfg.mode = "login";
+share_config_save(wsid, cfg);
+cfg = share_config_load(wsid);
+check(cfg.enabled == true && cfg.token.length() > 8 && cfg.mode == "login", "enabled login config persists and has a token");
+
+pub = share_public(wsid, cfg);
+check(pub.enabled && pub.link == "/share/" + cfg.token + "/" && pub.mode == "login", "public settings show link and mode");
+
+ws = StubWs(wsid, "Shared workspace");
+other_ws = StubWs(other, "Other secret workspace");
+mgr = StubManagerShare([
+    [id = "s1", workspace_id = wsid, status = "done", token_usage = 7],
+    [id = "s2", workspace_id = other, status = "running", token_usage = 99],
+]);
+reg = StubRegistry([ws, other_ws], mgr);
+host = StubHost(reg);
+
+found = share_find_by_token(host, cfg.token);
+check(!std.is_none(found) && found.workspace_id == wsid, "invite token resolves to the workspace");
+check(std.is_none(share_find_by_token(host, "not-a-token")), "unknown invite token resolves to None");
+
+// ── cookie sessions + 2 week inactivity revoke ──────────────────────────────
+cfg.sessions = [[
+    id = "sess1",
+    account = "alice",
+    created = 1000,
+    last_used = 1000,
+    ip = "1.1.1.1",
+]];
+cookies = std.json();
+cookies[share_cookie_name(wsid)] = "sess1";
+req = [cookies = cookies, is_secure = false, headers = []];
+
+a = share_auth(wsid, cfg, req, 1000 + SHARE_SESSION_TTL_MS);
+check(a.ok && a.account == "alice", "a session valid at the 14-day edge authenticates");
+check(std.float(std.string(cfg.sessions[0].last_used)) == 1000 + SHARE_SESSION_TTL_MS, "a valid request refreshes last_used");
+
+cfg.sessions = [[id = "sess1", account = "alice", created = 1000, last_used = 1000, ip = "1.1.1.1"]];
+a = share_auth(wsid, cfg, req, 1000 + SHARE_SESSION_TTL_MS + 1);
+check(!a.ok && cfg.sessions.size() == 0, "a session idle for more than 14 days is revoked");
+
+cfg.sessions = [[id = "sess1", account = "alice", created = 1000, last_used = 1000, ip = "1.1.1.1"]];
+cfg.mode = "login";
+share_config_save(wsid, cfg);
+
+// ── login throttle + 3 fail IP ban ──────────────────────────────────────────
+SHARE_LOGIN_PLACES = [];
+ip = "10.0.0.1";
+t0 = 2000000;
+check(share_login_throttle(ip, t0).ok, "first login attempt is allowed");
+share_login_failed(ip, t0 + 1);
+share_login_failed(ip, t0 + 2);
+check(share_login_places(ip).fails == 2 && share_login_places(ip).ban_until == 0, "two fails do not ban yet");
+share_login_failed(ip, t0 + 3);
+check(share_login_places(ip).ban_until >= t0 + 3 + SHARE_LOGIN_BAN_MS, "third consecutive fail sets a temporary IP ban");
+b = share_login_throttle(ip, t0 + 4);
+check(!b.ok && b.reason.contains("failed logins"), "a banned IP is refused");
+b = share_login_throttle(ip, t0 + SHARE_LOGIN_BAN_MS + 10);
+check(b.ok, "after the ban expires the IP may try again");
+
+ip2 = "10.0.0.2";
+SHARE_LOGIN_PLACES = [];
+for(i = 0; i < SHARE_LOGIN_MAX_PER_MIN; i++)
+    check(share_login_throttle(ip2, t0 + i * 1000).ok, "submit " + std.string(i + 1) + " allowed");
+b = share_login_throttle(ip2, t0 + SHARE_LOGIN_MAX_PER_MIN * 1000);
+check(!b.ok && b.reason.contains("attempts"), "the submit rate limit refuses the next one in the minute");
+
+// ── accounts: password hashes stored, never shown by the public settings ──
+cfg.accounts = [];
+hasher = StubHash();
+res = share_account_add(cfg, "alice", "pw", hasher);
+check(res.ok && cfg.accounts.size() == 1 && cfg.accounts[0].password_hash == "hash:pw", "account add stores the hash");
+res = share_account_add(cfg, "bob", "x", hasher);
+check(res.ok && cfg.accounts.size() == 2, "second account is added");
+check(!share_account_add(cfg, "al ice", "x", hasher).ok, "username with a space is refused");
+check(share_account_delete(cfg, "alice") && cfg.accounts.size() == 1, "account delete removes it");
+check(!share_account_delete(cfg, "alice"), "deleting a missing account is refused");
+pub2 = share_public(wsid, cfg);
+check(pub2.accounts.size() == 1 && pub2.accounts[0].username == "bob" && !pub2.accounts[0].has("password_hash"), "public accounts list usernames only");
+
+// ── server-side workspace filtering ─────────────────────────────────────────
+req_list = [method = "GET", matches = ["", "/api/workspaces"], query_params = []];
+resp = share_api(host, None, "", cfg, req_list, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && resp.body.contains("Shared workspace"), "workspaces list keeps the shared workspace");
+check(!resp.body.contains("Other secret"), "workspaces list never leaks another workspace");
+check(!resp.body.contains("s2"), "workspaces stats count the shared workspace only");
+check(resp.body.contains("token_usage"), "filtered stats are present");
+
+req_scope = [method = "GET", matches = ["", "/api/scope"], query_params = []];
+resp = share_api(host, None, "", cfg, req_scope, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "scope names only the shared workspace");
+
+// ── registered route handlers: login gate, redirect, login cookie flow ─────
+fh = FakeHttp();
+share_register(fh, host, None, "", reg, "/does/not/exist");
+check(fh.routes.size() >= 5, "share registers routes");
+
+api_route = fh.find("*", "/api/.*)$");
+check(!std.is_none(api_route), "scoped API route is registered");
+check(!std.is_none(fh.find("POST", "login$")), "login POST route is registered");
+index_route = fh.find("GET", "index.html)");
+check(!std.is_none(index_route), "index route is registered");
+
+// before login: API answers 401 with no workspace data
+req_api = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = api_route.handler(req_api, None);
+check(resp.status_code == 401 && resp.body.contains("Login required") && !resp.body.contains("Shared workspace"), "login mode: unauthenticated API answers 401 without data");
+
+// before login: index redirects to the login page
+req_idx = [method = "GET", matches = [cfg.token], cookies = std.json(), headers = [], is_secure = false];
+resp = index_route.handler(req_idx, None);
+check(resp.status_code == 302 && std.string(resp.headers["Location"]) == "/share/" + cfg.token + "/login", "login mode: index redirects to /login");
+
+// login POST with the stub hash creates a session cookie
+cfg.accounts = [[username = "bob", password_hash = "hash:pw", created = 1]];
+cfg.sessions = [];
+share_config_save(wsid, cfg);
+login_route = fh.find("POST", "login$");
+login_ip = "10.9.9.9";
+req_login = [method = "POST", matches = [cfg.token], body = "{\"username\":\"bob\",\"password\":\"pw\"}", client_ip = login_ip, cookies = std.json(), headers = [], is_secure = false];
+resp = login_route.handler(req_login, None);
+check(resp.status_code == 200 && resp.body.contains("bob"), "login with the right password succeeds");
+set_cookie = std.string(resp.headers["Set-Cookie"]);
+check(set_cookie.starts("ma_share_" + wsid + "=") && set_cookie.contains("HttpOnly") && set_cookie.contains("Path=/share/" + cfg.token + "/"), "login sets an HttpOnly path-scoped cookie");
+loaded = share_config_load(wsid);
+check(loaded.sessions.size() == 1 && loaded.sessions[0].account == "bob", "a login session is persisted");
+
+// the login cookie authenticates the scoped API
+sid = std.string(loaded.sessions[0].id);
+cookies = std.json();
+cookies[share_cookie_name(wsid)] = sid;
+req_auth = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = cookies, headers = [], is_secure = false];
+resp = api_route.handler(req_auth, None);
+check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "the login cookie authenticates the scoped API");
+
+// wrong password: 401, no session added
+req_bad = [method = "POST", matches = [cfg.token], body = "{\"username\":\"bob\",\"password\":\"wrong\"}", client_ip = "10.9.9.8", cookies = std.json(), headers = [], is_secure = false];
+resp = login_route.handler(req_bad, None);
+check(resp.status_code == 401 && resp.body.contains("Wrong username or password."), "wrong password is a generic 401");
+
+// public mode: no login needed, API answers filtered data directly
+cfg.mode = "public";
+share_config_save(wsid, cfg);
+req_pub = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = api_route.handler(req_pub, None);
+check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "public mode answers the filtered workspace");
+
+// cleanup
+p = share_path(wsid);
+if(fileio.exists(p)) {
+    try { fileio.remove(p); } catch(e) {}
+}
+
+std.print("share_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+std.print("PASSED");
+std.exitprocess(0);

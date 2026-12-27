@@ -169,6 +169,11 @@ const state = {
   taskSig: '',
   dialogNode: null,          // the node of the settings dialog
   newWs: null,               // {node, parent} of the workspace dialog
+  share: false,              // limited invite view (#1110): only one shared workspace's chats
+  shareBase: '',             // '/share/<token>'
+  shareScope: null,          // GET /api/scope of the invite link
+  shareNode: '',             // node + workspace of the share dialog
+  shareWs: '',
 };
 
 function nd(id) {
@@ -640,6 +645,7 @@ function updateLamps() {
 
 /* ── views / tabs ── */
 function showView(view) {
+  if (state.share && view === 'globalTasks') view = 'workspace';
   state.view = view;
   $('workspaceView').classList.toggle('hidden', view !== 'workspace');
   $('globalTasksView').classList.toggle('hidden', view !== 'globalTasks');
@@ -649,6 +655,7 @@ function showView(view) {
 }
 
 function showTab(tab) {
+  if (state.share && tab !== 'chat') tab = 'chat';
   state.tab = tab;
   store('tab', tab);
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -1460,6 +1467,7 @@ async function sendPrompt() {
   } catch (e) {
     state.pendingUser = null;
     toast('The prompt was not sent: ' + e.message, 'error');
+    if (String(e.message || '').includes('No model endpoint')) openSettings();
   } finally {
     renderSessionHeader();
   }
@@ -1598,6 +1606,7 @@ function slug(name) {
 }
 
 function openWorkspaceDialog(nodeId, parentId) {
+  if (state.share) return;
   const n = nodeById(nodeId);
   const d = nd(nodeId);
   const parent = parentId ? d.byId[parentId] : null;
@@ -2010,6 +2019,75 @@ function renderNotifications() {
     '<div class="notification-meta">' + esc(n.nodeName) + (n.time ? '  ·  ' + esc(timeAgo(n.time)) : '') + '</div></div>').join('');
 }
 
+/* ── sharing a workspace (#1110) ── */
+function shareDialogTarget() {
+  if (!state.shareNode || !state.shareWs) return null;
+  return { node: state.shareNode, ws: state.shareWs };
+}
+function renderShareDialog(s) {
+  const target = shareDialogTarget();
+  if (!target) return;
+  $('shareEnabled').checked = truthy(s && s.enabled);
+  $('shareMode').value = (s && s.mode === 'login') ? 'login' : 'public';
+  const link = s && s.link ? (window.location.origin + s.link) : '';
+  $('shareLink').textContent = link || '(enable sharing to get a link)';
+  const accts = arr(s && s.accounts);
+  setHtml($('shareAccounts'), accts.length ? accts.map((a) =>
+    '<div class="share-account-row"><b>' + esc(a.username) + '</b>' +
+    '<button class="btn btn-small btn-danger" data-share-del="' + esc(a.username) + '">Delete</button></div>').join('') : '<span class="form-hint">No accounts yet.</span>');
+}
+async function loadShareSettings() {
+  const target = shareDialogTarget();
+  if (!target) return;
+  try { renderShareDialog(await api(target.node).get('/api/workspaces/' + enc(target.ws) + '/share')); }
+  catch (e) { setHtml($('shareAccounts'), '<span class="form-hint">Could not load sharing settings: ' + esc(e.message) + '</span>'); }
+}
+async function openShareDialog() {
+  if (state.share || !state.sel.node || !state.sel.ws) return;
+  state.shareNode = state.sel.node;
+  state.shareWs = state.sel.ws;
+  const w = workspaceOf(state.sel.node, state.sel.ws);
+  setText($('shareDialogTitle'), 'Share workspace' + (w ? ' — ' + w.name : ''));
+  renderShareDialog(null);
+  openDialog('shareDialog');
+  await loadShareSettings();
+}
+async function shareSave() {
+  const target = shareDialogTarget();
+  if (!target) return;
+  const body = { enabled: $('shareEnabled').checked ? 'true' : 'false', mode: $('shareMode').value };
+  try { renderShareDialog(await api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', body)); toast('Sharing settings saved.', 'success'); }
+  catch (e) { toast('Could not save sharing settings: ' + e.message, 'error'); }
+}
+async function shareRegenerate() {
+  const target = shareDialogTarget();
+  if (!target) return;
+  if (!window.confirm('Generate a new invite link? Old links and sessions stop working.')) return;
+  try {
+    renderShareDialog(await api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', { regenerate: 'yes', enabled: $('shareEnabled').checked ? 'true' : 'false', mode: $('shareMode').value }));
+    toast('A new invite link was generated.', 'success');
+  } catch (e) { toast('Could not regenerate the link: ' + e.message, 'error'); }
+}
+async function shareAddAccount() {
+  const target = shareDialogTarget();
+  if (!target) return;
+  const username = $('shareUser').value.trim();
+  const password = $('sharePass').value;
+  if (!username || !password) { toast('Enter a username and a password.', 'warn'); return; }
+  try {
+    renderShareDialog(await api(target.node).post('/api/workspaces/' + enc(target.ws) + '/share/accounts', { username, password }));
+    $('sharePass').value = '';
+    toast('Account saved.', 'success');
+  } catch (e) { toast('Could not add the account: ' + e.message, 'error'); }
+}
+async function shareDeleteAccount(username) {
+  const target = shareDialogTarget();
+  if (!target) return;
+  if (!window.confirm('Delete the account "' + username + '"? Its sessions are revoked.')) return;
+  try { renderShareDialog(await api(target.node).del('/api/workspaces/' + enc(target.ws) + '/share/accounts/' + enc(username))); toast('Account removed.', 'success'); }
+  catch (e) { toast('Could not remove the account: ' + e.message, 'error'); }
+}
+
 /* ── dialogs ── */
 function openDialog(id) { $(id).classList.remove('hidden'); }
 function closeDialog(id) {
@@ -2017,8 +2095,89 @@ function closeDialog(id) {
   if (id === 'settingsDialog') state.dialogNode = null;
 }
 
+/* endpoints (#1111): model endpoint files of the node, written in Configs/miniagent/modelconfigs/ */
+async function refreshEndpoints(fill) {
+  const nodeId = state.dialogNode;
+  if (!nodeId) return;
+  let data = null;
+  try {
+    data = await api(nodeId).get('/api/endpoints');
+  } catch (e) {
+    setHtml($('endpointList'), '<span class="form-hint">' + (e.status === 404 ? 'This node has no endpoint settings (an older version).' : 'Could not load: ' + esc(e.message)) + '</span>');
+    return;
+  }
+  if (state.dialogNode !== nodeId) return;
+  const eps = arr(data && data.endpoints);
+  const rows = eps.map((p) =>
+    '<div class="endpoint-row">' +
+      (truthy(p.active)
+        ? '<span class="chip done">active</span>'
+        : '<button class="btn btn-small" data-ep-act="use" data-ep-name="' + esc(p.name) + '">Use</button>') +
+      '<b>' + esc(p.name) + '</b>' +
+      '<span class="tree-sub">' + esc(p.url || '') + '</span>' +
+      (p.model ? '<span class="tree-sub">' + esc(p.model) + '</span>' : '') +
+      (truthy(p.token_set) ? '<span class="tree-sub">token ' + esc(p.token_hint || 'set') + '</span>' : '') +
+      '<button class="btn btn-small btn-danger" data-ep-act="delete" data-ep-name="' + esc(p.name) + '">Delete</button>' +
+    '</div>').join('');
+  setHtml($('endpointList'), eps.length ? rows : '<div class="form-hint">No endpoints configured yet. Add one below — workspaces wait for an endpoint.</div>');
+}
+
+async function endpointAction(btn) {
+  const nodeId = state.dialogNode;
+  if (!nodeId) return;
+  const name = btn.dataset.epName;
+  const act = btn.dataset.epAct;
+  btn.disabled = true;
+  try {
+    if (act === 'use') {
+      await api(nodeId).put('/api/endpoints/active', { name });
+      toast('The endpoint is now active.', 'success');
+    } else if (act === 'delete') {
+      if (!window.confirm('Delete the endpoint "' + name + '"? Its config file is removed.')) { btn.disabled = false; return; }
+      await api(nodeId).del('/api/endpoints/' + enc(name));
+      toast('The endpoint was removed.', 'success');
+    }
+    await refreshEndpoints(false);
+  } catch (e) {
+    btn.disabled = false;
+    toast('That did not work: ' + e.message, 'error');
+  }
+}
+
+async function saveEndpoint() {
+  const nodeId = state.dialogNode;
+  if (!nodeId) return;
+  const name = $('endpointName').value.trim();
+  const url = $('endpointUrl').value.trim();
+  if (!name || !url) { toast('An endpoint needs a name and a URL.', 'warn'); return; }
+  const body = {
+    name, url,
+    model: $('endpointModel').value.trim(),
+    max_tokens: Number($('endpointContext').value) || 128000,
+    max_running_agents: Number($('endpointAgents').value) || 0,
+  };
+  const token = $('endpointToken').value.trim();
+  if (token) body.token = token;
+  try {
+    await api(nodeId).post('/api/endpoints', body);
+    $('endpointToken').value = '';
+    toast('Endpoint saved.', 'success');
+    await refreshEndpoints(false);
+  } catch (e) {
+    toast('Could not save the endpoint: ' + e.message, 'error');
+  }
+}
+
+async function checkEndpointsConfigured() {
+  try {
+    const data = await api('local').get('/api/endpoints');
+    if (!arr(data && data.endpoints).length || !data.active) openSettings();
+  } catch (e) {}
+}
+
 /* settings: the sessions of a node and its Telegram gateway */
 async function openSettings() {
+  if (state.share) return;
   const sel = $('settingsNode');
   const nodes = state.nodes.filter((n) => n.kind === 'node' && n.online && n.api);
   sel.innerHTML = nodes.map((n) => '<option value="' + esc(n.id) + '">' + esc(n.name) + (n.local ? ' (this node)' : '') + '</option>').join('');
@@ -2039,6 +2198,7 @@ async function loadSettings(nodeId) {
     toast('Could not load the settings: ' + e.message, 'error');
   }
   await refreshGateway(true);
+  await refreshEndpoints(true);
 }
 
 async function refreshGateway(fill) {
@@ -2118,6 +2278,8 @@ function onTreeClick(e) {
   const wsId = row && row.dataset.ws;
   const act = btn.dataset.act;
 
+  if (state.share && (act === 'add-ws' || act === 'add-sub' || act === 'del-ws')) return;
+
   if (act === 'toggle-node') {
     const n = nodeById(nodeId);
     if (!n || n.kind !== 'node') return;
@@ -2188,6 +2350,13 @@ function bindEvents() {
   $('btnSettings').addEventListener('click', openSettings);
   $('settingsNode').addEventListener('change', (e) => loadSettings(e.target.value));
   $('btnSaveSettings').addEventListener('click', saveSettings);
+  $('btnEndpointSave').addEventListener('click', saveEndpoint);
+  $('endpointList').addEventListener('click', (e) => { const b = e.target.closest('[data-ep-act]'); if (b) endpointAction(b); });
+  $('btnShareWorkspace').addEventListener('click', openShareDialog);
+  $('btnShareSave').addEventListener('click', shareSave);
+  $('btnShareRegenerate').addEventListener('click', shareRegenerate);
+  $('btnShareAddAccount').addEventListener('click', shareAddAccount);
+  $('shareAccounts').addEventListener('click', (e) => { const b = e.target.closest('[data-share-del]'); if (b) shareDeleteAccount(b.dataset.shareDel); });
 
   $('modeToggle').addEventListener('click', (e) => { const b = e.target.closest('button[data-mode]'); if (b) setMode(b.dataset.mode); });
   $('reasoningEffort').addEventListener('change', (e) => setEffort(e.target.value));
@@ -2235,7 +2404,7 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    ['detailDialog', 'workspaceDialog', 'settingsDialog', 'scheduleDialog'].some((id) => {
+    ['detailDialog', 'workspaceDialog', 'settingsDialog', 'scheduleDialog', 'shareDialog'].some((id) => {
       if ($(id).classList.contains('hidden')) return false;
       closeDialog(id);
       return true;
@@ -2259,6 +2428,21 @@ function restoreState() {
 }
 
 async function restoreSelection() {
+  if (state.share) {
+    for (let i = 0; i < 60 && !nd('local').loaded && !nd('local').error; i++) { ensureNode('local'); await sleep(100); }
+    const ws = state.shareScope && state.shareScope.workspace && state.shareScope.workspace.id;
+    if (!ws || !workspaceOf('local', ws)) return;
+    state.openNodes.add('local');
+    state.openWs.add(wsKey('local', ws));
+    let prior = null;
+    try { prior = JSON.parse(store('sel') || 'null'); } catch (e) { prior = null; }
+    if (prior && prior.session) {
+      for (let i = 0; i < 30 && !nd('local').rev; i++) await sleep(100);
+      if (nd('local').sessions.some((s) => s.id === prior.session && String(s.workspace_id) === String(ws))) { await selectSession('local', ws, prior.session); return; }
+    }
+    await selectWorkspace('local', ws);
+    return;
+  }
   let sel = null;
   try { sel = JSON.parse(store('sel') || 'null'); } catch (e) { sel = null; }
   if (!sel || !sel.node || !sel.ws) return;
@@ -2279,6 +2463,13 @@ async function restoreSelection() {
 }
 
 async function init() {
+  const m = String(window.location.pathname || '').match(/^\/share\/([0-9a-zA-Z_-]+)/);
+  if (m) {
+    state.share = true;
+    state.shareBase = m[0];
+    document.body.classList.add('share-mode');
+    try { state.shareScope = await api('local').get('/api/scope'); } catch (e) { return; }
+  }
   bindEvents();
   restoreState();
   showTab(state.tab);
@@ -2290,6 +2481,8 @@ async function init() {
   await loadNodes();
   ensureNode('local');
   await restoreSelection();
+
+  if (!state.share) checkEndpointsConfigured();
 
   // the gateway status of an open settings dialog; the node list as a fallback for
   // a node whose live feed does not tell (an older one)

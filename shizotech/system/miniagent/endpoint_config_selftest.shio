@@ -1,0 +1,125 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  endpoint_config_selftest.shio — the model endpoint store and API (#1111)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "endpoint_config"
+
+passed = 0;
+failed = 0;
+
+check(cond, label, info = "") {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label + "  " + info);
+    }
+}
+
+suffix = std.random_hash(4);
+n1 = "selftest_ep_a_" + suffix;
+n2 = "selftest_ep_b_" + suffix;
+
+// clean leftovers from an earlier interrupted run
+for(n : [n1, n2]) {
+    p = model_config_user_file(MODEL_CONFIG_PACKAGE, n);
+    if(fileio.exists(p)) {
+        try { fileio.remove(p); } catch(e) {}
+    }
+}
+active_before = endpoint_active_read();
+endpoint_active_write("");
+
+table = ApiRouter();
+
+node = [
+    cfg = None,
+    worker_cfg_spec = "",
+    registry = None,
+    ai = None,
+];
+
+endpoint_api_register(table, node, "");
+
+r = table.dispatch("GET", "/api/endpoints");
+check(r.status_code == 200 && r.json.ok && std.is_list(r.json.data.endpoints), "GET /api/endpoints returns a list", r.body);
+
+body = [
+    name = n1,
+    url = "http://localhost:8001/v1/",
+    model = "m1",
+    max_tokens = 32000,
+    max_running_agents = 3,
+    token = "secret-token-12345",
+];
+r = table.dispatch("POST", "/api/endpoints", body);
+check(r.status_code == 200 && r.json.ok, "POST /api/endpoints saves an endpoint", r.body);
+check(r.body.find("secret-token-12345") < 0, "POST response never leaks the token", r.body);
+
+path1 = model_config_user_file(MODEL_CONFIG_PACKAGE, n1);
+check(fileio.exists(path1) && path1.find("modelconfigs") >= 0, "endpoint file lives under modelconfigs/", path1);
+saved = fileio.read_json(path1, true);
+check(std.is_json(saved) && saved.token == "secret-token-12345", "token is stored in the endpoint file");
+check(std.is_json(saved) && saved.url == "http://localhost:8001", "url is normalized in the endpoint file", saved.url);
+
+r = table.dispatch("GET", "/api/endpoints");
+found = None;
+for(p : r.json.data.endpoints) {
+    if(p.name == n1)
+        found = p;
+}
+check(!std.is_none(found) && found.name == n1, "GET exposes the endpoint name", r.body);
+check(!std.is_none(found) && found.url == "http://localhost:8001", "GET exposes the url", r.body);
+check(!std.is_none(found) && found.model == "m1", "GET exposes the model", r.body);
+check(!std.is_none(found) && found.token_set, "GET exposes token_set", r.body);
+check(!std.is_none(found) && found.token_hint.find("2345") >= 0 && found.token_hint.find("12345") < 0, "token hint shows only the ends");
+check(r.body.find("secret-token-12345") < 0, "GET response never leaks the token");
+
+r = table.dispatch("PUT", "/api/endpoints/active", [name = n1]);
+check(r.status_code == 200 && r.json.ok && r.json.data.active == n1, "PUT /api/endpoints/active selects the endpoint", r.body);
+check(std.string(node.worker_cfg_spec).find(n1 + ".json") >= 0, "activation updates node.worker_cfg_spec", std.string(node.worker_cfg_spec));
+check(!std.is_none(node.cfg) && node.cfg.url == "http://localhost:8001", "activation loads the node config", std.string(node.cfg.url));
+check(endpoint_active_read() == n1, "active marker file records the endpoint");
+
+// update without a token keeps the stored one
+r = table.dispatch("POST", "/api/endpoints", [name = n1, url = "http://localhost:8002"]);
+check(r.status_code == 200 && r.json.ok, "POST updates an existing endpoint", r.body);
+saved = fileio.read_json(path1, true);
+check(saved.url == "http://localhost:8002" && saved.token == "secret-token-12345", "update without token keeps the stored token", std.string(saved.token));
+check(saved.name == "m1" && saved.max_tokens == 32000 && saved.max_running_agents == 3, "update without fields keeps model and limits");
+
+r = table.dispatch("POST", "/api/endpoints", [name = n1]);
+check(r.status_code == 400 && !r.json.ok, "POST without url is refused", r.body);
+r = table.dispatch("POST", "/api/endpoints", [name = "bad/name", url = "http://x"]);
+check(r.status_code == 400 && !r.json.ok, "POST with a path in the name is refused", r.body);
+r = table.dispatch("PUT", "/api/endpoints/active", [name = n1 + "_missing"]);
+check(r.status_code == 404 && !r.json.ok, "activating an unknown endpoint is 404", r.body);
+
+// second endpoint, then delete the active one: the remaining one becomes active
+r = table.dispatch("POST", "/api/endpoints", [name = n2, url = "http://localhost:8003"]);
+check(r.status_code == 200 && r.json.ok, "POST saves a second endpoint", r.body);
+r = table.dispatch("DELETE", "/api/endpoints/" + n1);
+check(r.status_code == 200 && r.json.ok, "DELETE removes the active endpoint", r.body);
+check(!fileio.exists(path1), "deleted endpoint file is gone");
+check(r.json.data.active != "" && r.json.data.active != n1, "deleting the active endpoint activates another one", r.body);
+
+r = table.dispatch("DELETE", "/api/endpoints/" + n2);
+check(r.status_code == 200 && r.json.ok && r.json.data.active == "", "deleting the last endpoint clears the active marker", r.body);
+r = table.dispatch("DELETE", "/api/endpoints/" + n2);
+check(r.status_code == 404 && !r.json.ok, "deleting an unknown endpoint is 404", r.body);
+
+// restore the previous active choice
+if(active_before != "") {
+    endpoint_active_write(active_before);
+}
+
+std.print("endpoint_config_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+
+std.print("PASSED");
+std.exitprocess(0);

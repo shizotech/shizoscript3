@@ -1,0 +1,244 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  endpoint_config.shio — the model endpoint store of a node (#1111)
+//
+//  Endpoints are model config files in Configs/miniagent/modelconfigs/<name>.json
+//  (model_config_user_file); the chosen one is recorded in
+//  Configs/miniagent/active_endpoint.json. Adding / activating an endpoint from
+//  the web interface updates the node's config and every workspace's cfg_spec,
+//  so the next session uses it.
+//
+//      GET    /api/endpoints            {active, endpoints: [public endpoint]}
+//      POST   /api/endpoints            {name, url, model?, max_tokens?,
+//                                        max_running_agents?, token?, clear_token?}
+//      PUT    /api/endpoints/active     {name}
+//      DELETE /api/endpoints/<name>
+//
+//  Tokens are write-only: the API answers token_set + token_hint only.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#include "model_config_cli"
+#include "node_api"
+
+ENDPOINT_ACTIVE_KEY = "active_endpoint";
+
+endpoint_dir() {
+    return model_config_user_dir(MODEL_CONFIG_PACKAGE);
+}
+
+endpoint_active_path() {
+    return std.string(std.config_path(MODEL_CONFIG_PACKAGE, ENDPOINT_ACTIVE_KEY));
+}
+
+endpoint_active_read() {
+    p = endpoint_active_path();
+    if(!fileio.exists(p))
+        return "";
+    try {
+        d = fileio.read_json(p, true);
+        if(std.is_json(d))
+            return node_api_get(d, "name");
+    } catch(e) {}
+    return "";
+}
+
+endpoint_active_write(name) {
+    p = endpoint_active_path();
+    name = std.string(name ?? "").strip();
+    if(!name) {
+        try { fileio.remove(p); } catch(e) {}
+        return true;
+    }
+    try {
+        fileio.mkdir(fileio.file_dir(p));
+        fileio.write_json(p, [name = name], true, true);
+        return true;
+    } catch(e) {
+        return false;
+    }
+}
+
+endpoint_names() {
+    out = [];
+    dir = endpoint_dir();
+    if(!fileio.is_directory(dir))
+        return out;
+    files = [];
+    try { files = fileio.files(dir, false); } catch(e) { return out; }
+    for(f : files) {
+        n = std.string(f);
+        if(fileio.file_ext(n).lowercase() == "json")
+            out.push_back(std.string(fileio.pure_name(n)));
+    }
+    return out;
+}
+
+endpoint_public(name, cfg, active) {
+    tok = std.string(cfg.token ?? "");
+    hint = "";
+    if(tok.length() > 8)
+        hint = tok.substr(0, 4) + "…" + tok.substr(tok.length() - 4);
+    else if(tok)
+        hint = "set";
+    return [
+        name = std.string(name ?? ""),
+        url = std.string(cfg.url ?? ""),
+        model = std.string(cfg.name ?? ""),
+        max_tokens = cfg.max_tokens,
+        max_running_agents = cfg.max_running_agents,
+        token_set = json.bool(tok ? true : false),
+        token_hint = hint,
+        active = json.bool(std.string(name ?? "") == std.string(active ?? "")),
+        path = model_config_user_file(MODEL_CONFIG_PACKAGE, name),
+    ];
+}
+
+endpoint_read(name) {
+    path = model_config_user_file(MODEL_CONFIG_PACKAGE, name);
+    if(!fileio.exists(path))
+        return None;
+    cfg = ModelConfig();
+    if(!cfg.load_profile(path, "", false))
+        return None;
+    return cfg;
+}
+
+endpoint_list() {
+    active = endpoint_active_read();
+    out = [];
+    for(n : endpoint_names()) {
+        cfg = endpoint_read(n);
+        if(!cfg)
+            continue;
+        out.push_back(endpoint_public(n, cfg, active));
+    }
+    return [active = active, endpoints = out];
+}
+
+endpoint_save(name, body) {
+    name = std.string(name ?? "").strip();
+    if(!name || !model_config_safe_token(name))
+        return [ok = false, error = "endpoint name must be a plain token (a-z A-Z 0-9 _ - .)"];
+    url = node_api_get(body, "url").strip();
+    if(!url)
+        return [ok = false, error = "Missing 'url'"];
+    path = model_config_user_file(MODEL_CONFIG_PACKAGE, name);
+    existing = None;
+    if(fileio.exists(path)) {
+        c0 = ModelConfig();
+        try { if(c0.load_profile(path, "", false)) existing = c0; } catch(e) {}
+    }
+    tok = node_api_get(body, "token").strip();
+    if(!tok && existing)
+        tok = std.string(existing.token ?? "");
+    if(body.has("clear_token")) {
+        v = std.string(body.clear_token).lowercase();
+        if(v == "1" || v == "true" || v == "yes")
+            tok = "";
+    }
+    model = node_api_get(body, "model").strip();
+    if(!model && existing)
+        model = std.string(existing.name ?? "");
+    ctx_text = node_api_get(body, "max_tokens");
+    context = ctx_text.strip() ? std.int(ctx_text) : (existing ? std.int(existing.max_tokens) : 128000);
+    ag_text = node_api_get(body, "max_running_agents");
+    agents = ag_text.strip() ? std.int(ag_text) : (existing ? std.int(existing.max_running_agents) : 0);
+    cfg = ModelConfig();
+    cfg.set(url, tok, model, context, agents, false);
+    if(!cfg.save(path))
+        return [ok = false, error = "could not write " + path];
+    return [ok = true, endpoint = endpoint_public(name, cfg, endpoint_active_read())];
+}
+
+// Point the node (and every workspace / session spawner) at a saved endpoint.
+node_apply_endpoint(node, cfg, path) {
+    if(!node)
+        return;
+    try { node.cfg = cfg; } catch(e) {}
+    try { node.worker_cfg_spec = path; } catch(e) {}
+    try {
+        reg = node.registry;
+        if(reg) {
+            reg.cfg_spec = path;
+            if(reg.manager)
+                reg.manager.cfg_spec = path;
+            for(k, w : reg.workspaces)
+                w.cfg_spec = path;
+        }
+    } catch(e) {}
+    try {
+        if(node.ai) {
+            props = [model = std.string(cfg.name ?? "")];
+            node.ai.set_props(props);
+        }
+    } catch(e) {}
+}
+
+endpoint_activate(node, name) {
+    name = std.string(name ?? "").strip();
+    if(!name)
+        return [ok = false, error = "Missing 'name'"];
+    path = model_config_user_file(MODEL_CONFIG_PACKAGE, name);
+    if(!fileio.exists(path))
+        return [ok = false, error = "unknown endpoint '" + name + "'"];
+    cfg = ModelConfig();
+    if(!cfg.load_profile(path, "", false))
+        return [ok = false, error = "could not load endpoint '" + name + "'"];
+    endpoint_active_write(name);
+    fileio.absolute_path(path);
+    node_apply_endpoint(node, cfg, fileio.absolute_path(path));
+    return [ok = true, name = name, path = path];
+}
+
+endpoint_api_register(server, host, api_token = "") {
+    api_token = std.string(api_token ?? "");
+
+    server.route("GET", "^/api/endpoints$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        return node_api_ok(endpoint_list());
+    });
+
+    server.route("POST", "^/api/endpoints$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return node_api_err("Invalid request body");
+        res = endpoint_save(node_api_get(body, "name"), body);
+        if(!res.ok)
+            return node_api_err(res.error, 400);
+        return node_api_ok(endpoint_list());
+    });
+
+    server.route("PUT", "^/api/endpoints/active$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return node_api_err("Invalid request body");
+        res = endpoint_activate(host, node_api_get(body, "name"));
+        if(!res.ok)
+            return node_api_err(res.error, 404);
+        return node_api_ok(endpoint_list());
+    });
+
+    server.route("DELETE", "^/api/endpoints/([0-9a-zA-Z_.-]+)$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        name = std.string(req.matches[0]);
+        path = model_config_user_file(MODEL_CONFIG_PACKAGE, name);
+        if(!fileio.exists(path))
+            return node_api_err("unknown endpoint", 404);
+        try { fileio.remove(path); } catch(e) {
+            return node_api_err("could not remove " + path, 409);
+        }
+        if(endpoint_active_read() == name) {
+            names = endpoint_names();
+            if(names.size())
+                endpoint_activate(host, std.string(names[0]));
+            else
+                endpoint_active_write("");
+        }
+        return node_api_ok(endpoint_list());
+    });
+}

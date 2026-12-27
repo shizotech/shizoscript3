@@ -72,6 +72,38 @@ ws_spec_profile(spec) {
     return std.string(parts.profile);
 }
 
+// #1111: a worker session needs an endpoint config file to exist (in web mode a
+// node starts without one and asks for it in the Settings dialog). An empty
+// spec keeps the old behaviour (tests, callers that give no config).
+ws_config_ready(spec) {
+    raw = ws_str(spec);
+    if(!raw)
+        return true;
+    parts = model_config_split_profile(raw);
+    path = ws_str(parts.path);
+    if(path)
+        path = fileio.absolute_path(path);
+    if(!path || !fileio.exists(path)) {
+        existing = model_config_resolve_existing(raw, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
+        path = std.is_none(existing) ? "" : ws_str(existing);
+    }
+    if(!path || !fileio.exists(path))
+        return false;
+    data = None;
+    try { data = fileio.read_json(path, true); } catch(e) { data = None; }
+    if(!std.is_json(data))
+        return false;
+    profile = ws_str(parts.profile);
+    if(profile) {
+        if(data.has(profile) && std.is_json(data[profile]))
+            return true;
+        if(data.has("profiles") && std.is_json(data.profiles) && data.profiles.has(profile) && std.is_json(data.profiles[profile]))
+            return true;
+        return false;
+    }
+    return true;
+}
+
 ws_valid_reasoning_effort(value) {
     effort = ws_str(value).lowercase();
     return effort == "low" || effort == "medium" || effort == "high";
@@ -1730,6 +1762,9 @@ class SessionManager {
 
         if(!path)
             return [ok = false, error = "unknown workspace"];
+
+        if(!ws_config_ready(cfg_spec))
+            return [ok = false, error = "No model endpoint configured. Open Settings to add one."];
 
         mode = ws_str(mode);
         if(mode != "goal")

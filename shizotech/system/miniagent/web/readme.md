@@ -104,9 +104,26 @@ never stops the worker. The task form is a sibling of `taskContent`, so a task u
 open form and its typed values intact. The separate `tasks/` worker-pool page is a legacy page
 denied at `/tasks`; the dashboard's Tasks tab uses the workspace goal/task API instead.
 
-Settings are per node (the select at the top of the dialog): the session limit and the
+Settings are per node (the select at the top of the dialog): the session limit, the
 Telegram gateway (`GET / PUT /api/gateway`; the token field is write-only, the status and the
-last log lines of the gateway process refresh while the dialog is open).
+last log lines of the gateway process refresh while the dialog is open) and the model endpoints
+(`GET / POST /api/endpoints`, `PUT /api/endpoints/active`, `DELETE /api/endpoints/<name>`): an
+endpoint is a model config file in `Configs/miniagent/modelconfigs/<name>.json`; the active one
+is used by every new session. With `--node --web` the console setup is skipped — the node starts
+without an endpoint, sessions are refused with "No model endpoint configured" and Settings opens
+automatically so one can be added and activated. Tokens are write-only in the API.
+
+The **Share** button in a workspace header opens `#shareDialog` (`share.shio`): enable the
+workspace invite link `/share/<token>/`, choose public or login-gated access, show/copy the link
+(proxy `/share/<token>/` from a public HTTPS server to the node's localhost HTTP server), manage
+username/password accounts (add/update or delete), save and regenerate the token. The shared page
+is detected from `/share/<token>` in `location.pathname` (`components/nodeapi.js`): all API calls
+use the invite prefix, a `401` in login mode goes to the login page, and `body.share-mode` hides
+the workspace controls, Settings, other workspaces and the Tasks/Architecture tabs. The server
+filters every response, so other workspaces never leave the node. Scheduled prompts (#1114): the
+**Schedule** button in the composer opens `#scheduleDialog` (in N hours, or a date/time picker);
+scheduled prompts appear as Scheduled cards in the Tasks tab and can be cancelled; the backend
+fires them at the due epoch second (`workspace_spec.md`).
 
 ## Look (2026-11-17)
 

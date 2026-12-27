@@ -451,3 +451,17 @@ select { padding-right: 26px; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* model endpoints (#1111) */
+.endpoint-list { margin: 4px 0 10px 0; }
+.endpoint-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+.endpoint-row b { min-width: 90px; }
+.endpoint-row .btn-danger { margin-left: auto; }
+
+/* shared invite view (#1110): only chat of the single shared workspace */
+body.share-mode #btnSettings, body.share-mode #btnGlobalTasks, body.share-mode #btnShareWorkspace,
+body.share-mode .tabbar [data-tab="tasks"], body.share-mode .tabbar [data-tab="architecture"],
+body.share-mode [data-act="add-ws"], body.share-mode [data-act="add-sub"], body.share-mode [data-act="del-ws"] { display: none !important; }
+body.share-mode #sidebar .section-head { display: none; }
+.share-account-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.share-account-row .btn-danger { margin-left: auto; }

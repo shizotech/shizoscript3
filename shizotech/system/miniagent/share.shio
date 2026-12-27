@@ -1,0 +1,864 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  share.shio — shareable workspaces of a miniagent node (#1110)
+//
+//  Every workspace can get an invite link `/share/<invite token>/`: a limited
+//  view of the dashboard that only shows that workspace and its chats (no
+//  workspace settings, no other workspace, no Tasks/Architecture tabs). The
+//  sharing mode is "public" (anyone with the link) or "login" (accounts with
+//  username + password, hashed with PBKDF2 by the web server).
+//
+//  All data is filtered SERVER SIDE: the share API routes answer only the
+//  shared workspace's sessions, tasks and live feed; before login nothing but
+//  the generic login page and assets is answered. Sessions are cookie tokens
+//  revoked after 14 days without a valid use; login has a small random delay,
+//  a submit rate limit and a temporary IP ban after 3 consecutive failures.
+//
+//  Settings live in <miniagent_home>/shares/<workspace id>.json:
+//      enabled, mode: "public"|"login", token, accounts: [{username, password_hash, created}],
+//      sessions: [{id, account, created, last_used, ip}]
+//
+//  Admin API (the normal dashboard, node api token):
+//      GET/PUT  /api/workspaces/<id>/share                 {enabled?, mode?, regenerate?}
+//      POST     /api/workspaces/<id>/share/accounts        {username, password}
+//      DELETE   /api/workspaces/<id>/share/accounts/<user>
+// ═════════════════════════════════════════════════════════════════════════════
+
+#include "miniagent_storage"
+#include "node_api"
+
+SHARE_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+SHARE_LOGIN_BAN_MS = 10 * 60 * 1000;
+SHARE_LOGIN_WINDOW_MS = 60 * 1000;
+SHARE_LOGIN_MAX_PER_MIN = 10;
+SHARE_LOGIN_MAX_FAILS = 3;
+
+SHARE_LOGIN_PLACES = [];
+
+
+share_str(v, def = "") {
+    if(std.is_none(v))
+        return def;
+    return std.string(v);
+}
+
+share_dir() {
+    return miniagent_home() + "/shares";
+}
+
+share_path(workspace_id) {
+    return share_dir() + "/" + share_str(workspace_id) + ".json";
+}
+
+share_defaults() {
+    return [
+        enabled = json.bool(false),
+        mode = "public",
+        token = "",
+        accounts = [],
+        sessions = [],
+    ];
+}
+
+share_config_save(workspace_id, cfg) {
+    path = share_path(workspace_id);
+    try {
+        fileio.mkdir(share_dir());
+        fileio.write_json(path, cfg, true, true);
+        return true;
+    } catch(e) {
+        std.error("[share] save failed: ", e);
+        return false;
+    }
+}
+
+share_config_load(workspace_id) {
+    cfg = share_defaults();
+    path = share_path(workspace_id);
+    data = None;
+    if(fileio.exists(path)) {
+        try { data = fileio.read_json(path, true); } catch(e) { data = None; }
+    }
+    if(std.is_json(data)) {
+        cfg.enabled = data.has("enabled") ? (data.enabled ? true : false) : false;
+        cfg.mode = data.has("mode") && std.string(data.mode) == "login" ? "login" : "public";
+        cfg.token = data.has("token") ? std.string(data.token) : "";
+        if(data.has("accounts") && std.is_list(data.accounts))
+            cfg.accounts = data.accounts.copy();
+        if(data.has("sessions") && std.is_list(data.sessions))
+            cfg.sessions = data.sessions.copy();
+    }
+    if(cfg.enabled && !cfg.token) {
+        cfg.token = std.random_hash(24);
+        share_config_save(workspace_id, cfg);
+    }
+    return cfg;
+}
+
+share_public(workspace_id, cfg) {
+    accounts = [];
+    for(a : cfg.accounts)
+        accounts.push_back([username = std.string(a.username), created = a.created]);
+    return [
+        workspace_id = share_str(workspace_id),
+        enabled = json.bool(cfg.enabled ? true : false),
+        mode = std.string(cfg.mode),
+        token = std.string(cfg.token),
+        link = cfg.enabled && cfg.token ? "/share/" + std.string(cfg.token) + "/" : "",
+        accounts = accounts,
+        sessions = cfg.sessions.size(),
+    ];
+}
+
+share_find_by_token(host, invite_token) {
+    invite_token = std.string(invite_token ?? "");
+    if(!invite_token)
+        return None;
+    reg = None;
+    try { reg = host.registry; } catch(e) { reg = None; }
+    if(!reg)
+        return None;
+    for(w : reg.list()) {
+        id = share_str(w.id);
+        if(!id || id == "root")
+            continue;
+        cfg = share_config_load(id);
+        if(cfg.enabled && std.string(cfg.token) == invite_token)
+            return [workspace_id = id, config = cfg];
+    }
+    return None;
+}
+
+share_cookie_name(workspace_id) {
+    return "ma_share_" + share_str(workspace_id);
+}
+
+share_request_cookie(req, name) {
+    try {
+        if(!std.is_json(req) || !req.has("cookies"))
+            return "";
+        c = req.cookies;
+        if(!std.is_json(c) || !c.has(name))
+            return "";
+        return std.string(c[name] ?? "");
+    } catch(e) {
+        return "";
+    }
+}
+
+share_is_secure(req) {
+    try {
+        if(req.is_secure)
+            return true;
+        if(std.is_json(req) && req.has("headers") && std.is_json(req.headers) && req.headers.has("x-forwarded-proto"))
+            return std.string(req.headers["x-forwarded-proto"]).lowercase().starts("https");
+    } catch(e) {}
+    return false;
+}
+
+share_cookie_header(workspace_id, invite_token, value, max_age, secure) {
+    h = share_cookie_name(workspace_id) + "=" + share_str(value) + "; Path=/share/" + share_str(invite_token) + "/; HttpOnly; SameSite=Lax";
+    if(max_age >= 0)
+        h += "; Max-Age=" + std.string(max_age);
+    if(secure)
+        h += "; Secure";
+    return h;
+}
+
+// Returns [ok, session, account]; mutates cfg.sessions (prunes expired, updates last_used).
+share_auth(workspace_id, cfg, req, now_ms) {
+    if(std.string(cfg.mode) == "public")
+        return [ok = true, session = None, account = ""];
+    val = share_request_cookie(req, share_cookie_name(workspace_id));
+    if(!val)
+        return [ok = false, session = None, account = ""];
+    kept = [];
+    sess = None;
+    for(s : cfg.sessions) {
+        if(std.string(s.id) == val) {
+            if(now_ms - std.float(std.string(s.last_used)) <= SHARE_SESSION_TTL_MS) {
+                s.last_used = now_ms;
+                sess = s;
+            } else {
+                sess = [expired = true];
+            }
+        }
+        if(std.string(s.id) == val && now_ms - std.float(std.string(s.last_used)) <= SHARE_SESSION_TTL_MS)
+            kept.push_back(s);
+        else if(std.string(s.id) != val)
+            kept.push_back(s);
+    }
+    cfg.sessions = kept;
+    if(!sess || sess.has("expired"))
+        return [ok = false, session = None, account = ""];
+    return [ok = true, session = sess, account = std.string(sess.account)];
+}
+
+share_login_places(ip) {
+    if(!std.is_json(SHARE_LOGIN_PLACES))
+        SHARE_LOGIN_PLACES = [];
+    ip = share_str(ip, "unknown");
+    if(!SHARE_LOGIN_PLACES.has(ip))
+        SHARE_LOGIN_PLACES[ip] = [fails = 0, ban_until = 0, attempts = []];
+    return SHARE_LOGIN_PLACES[ip];
+}
+
+// -> [ok, reason]; records a submit attempt at now_ms (rate limit + ban).
+share_login_throttle(ip, now_ms) {
+    place = share_login_places(ip);
+
+    if(place.ban_until && now_ms >= std.float(std.string(place.ban_until))) {
+        place.ban_until = 0;
+        place.fails = 0;
+    }
+
+    if(place.ban_until > 0)
+        return [ok = false, reason = "Too many failed logins. Try again later."];
+
+    kept = [];
+    for(t : place.attempts) {
+        if(now_ms - std.float(std.string(t)) < SHARE_LOGIN_WINDOW_MS)
+            kept.push_back(t);
+    }
+    place.attempts = kept;
+
+    if(kept.size() >= SHARE_LOGIN_MAX_PER_MIN)
+        return [ok = false, reason = "Too many login attempts. Wait a minute."];
+
+    place.attempts.push_back(now_ms);
+    return [ok = true, reason = ""];
+}
+
+share_login_failed(ip, now_ms) {
+    place = share_login_places(ip);
+    place.fails = std.int(place.fails) + 1;
+    if(place.fails >= SHARE_LOGIN_MAX_FAILS)
+        place.ban_until = now_ms + SHARE_LOGIN_BAN_MS;
+    return place;
+}
+
+share_login_success(ip) {
+    place = share_login_places(ip);
+    place.fails = 0;
+    place.ban_until = 0;
+    return true;
+}
+
+share_account_find(cfg, username) {
+    username = std.string(username ?? "");
+    for(a : cfg.accounts) {
+        if(std.string(a.username) == username)
+            return a;
+    }
+    return None;
+}
+
+share_account_add(cfg, username, password, http) {
+    username = std.string(username ?? "").strip();
+    password = std.string(password ?? "");
+    if(!username || username.length() > 64 || username.find(" ") >= 0)
+        return [ok = false, error = "username must be 1..64 characters without spaces"];
+    if(!password)
+        return [ok = false, error = "Missing 'password'"];
+    hash = "";
+    try { hash = std.string(http.hash_password(password)); } catch(e) {
+        return [ok = false, error = "password hashing failed: " + std.string(e)];
+    }
+    if(!hash)
+        return [ok = false, error = "password hashing failed"];
+    existing = share_account_find(cfg, username);
+    if(existing) {
+        existing.password_hash = hash;
+    } else {
+        cfg.accounts.push_back([username = username, password_hash = hash, created = std.millis()]);
+    }
+    return [ok = true, account = username];
+}
+
+share_account_delete(cfg, username) {
+    username = std.string(username ?? "");
+    kept = [];
+    removed = false;
+    for(a : cfg.accounts) {
+        if(std.string(a.username) == username)
+            removed = true;
+        else
+            kept.push_back(a);
+    }
+    cfg.accounts = kept;
+    return removed;
+}
+
+// ── server-side scoping ───────────────────────────────────────────────────────
+
+share_ws_record(record) {
+    out = std.is_json(record) ? record.copy() : [];
+    out.parent = "";
+    return out;
+}
+
+share_stats(manager, workspace_id) {
+    sessions = manager.list_sessions(workspace_id);
+    active = 0;
+    queued = 0;
+    tokens = 0;
+    for(s : sessions) {
+        st = std.string(s.status ?? "");
+        if(st == "starting" || st == "running" || st == "waiting")
+            active++;
+        else if(st == "queued")
+            queued++;
+        tokens += std.float(std.string(s.token_usage ?? 0));
+    }
+    return [
+        active_sessions = active,
+        queued_sessions = queued,
+        total_sessions = sessions.size(),
+        running_processes = 0,
+        token_usage = tokens,
+        session_status = active > 0 ? "running" : "idle",
+        max_sessions = manager.max_sessions(),
+    ];
+}
+
+share_scope_state(host, workspace_id, cfg, account) {
+    record = host.registry.record(workspace_id);
+    ws = host.registry.get(workspace_id);
+    return [
+        workspace = [id = share_str(workspace_id), name = ws ? std.string(ws.name) : "", description = record ? std.string(record.description ?? "") : ""],
+        mode = std.string(cfg.mode),
+        login = json.bool(std.string(cfg.mode) == "login"),
+        account = std.string(account),
+    ];
+}
+
+share_filter_sessions(sessions, workspace_id) {
+    out = [];
+    for(s : sessions) {
+        if(std.string(s.workspace_id) == share_str(workspace_id))
+            out.push_back(s);
+    }
+    return out;
+}
+
+share_node_self(host, workspace_id) {
+    name = "Node";
+    model = "";
+    try { name = host.node_name(); } catch(e) { try { name = std.string(host.name ?? "Node"); } catch(e2) {} }
+    try { model = std.string(host.cfg.name ?? ""); } catch(e) {}
+    return [
+        id = "local",
+        name = name,
+        kind = "node",
+        local = json.bool(true),
+        online = json.bool(true),
+        ip = "",
+        description = "",
+        model = model,
+        busy = json.bool(false),
+        tasks_running = 0,
+        goals = json.bool(false),
+        api = json.bool(true),
+    ];
+}
+
+share_response(code, payload, extra_headers = None) {
+    h = node_api_headers();
+    if(std.is_json(extra_headers)) {
+        for(k, v : extra_headers)
+            h[std.string(k)] = std.string(v);
+    }
+    return [status_code = code, headers = h, body = std.string(payload)];
+}
+
+share_html(code, text, extra_headers = None) {
+    h = node_api_headers();
+    h["Content-Type"] = "text/html; charset=utf-8";
+    h["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'";
+    if(std.is_json(extra_headers)) {
+        for(k, v : extra_headers)
+            h[std.string(k)] = std.string(v);
+    }
+    return [status_code = code, headers = h, body = std.string(text)];
+}
+
+share_login_page() {
+    return "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Sign in</title>" +
+        "<style>body{margin:0;background:#0d0f11;color:#e4d8b8;font-family:ui-monospace,Consolas,monospace;display:flex;align-items:center;justify-content:center;min-height:100vh}" +
+        ".box{width:320px;padding:22px;border:1px solid #4a4030;background:#15181c;border-radius:6px}" +
+        "h1{font-size:18px;margin:0 0 14px;color:#e8b04a}label{display:block;font-size:12px;margin:10px 0 4px}" +
+        "input{width:100%;box-sizing:border-box;padding:8px;background:#0d0f11;color:#e4d8b8;border:1px solid #3a3528;border-radius:4px}" +
+        "button{margin-top:14px;width:100%;padding:9px;background:#e8b04a;color:#101010;border:0;border-radius:4px;font-weight:700;cursor:pointer}" +
+        "#err{color:#e46a5a;font-size:12px;margin-top:10px}</style></head>" +
+        "<body><form class=\"box\" id=\"f\"><h1>Sign in to the shared workspace</h1>" +
+        "<label for=\"u\">Username</label><input id=\"u\" name=\"username\" autocomplete=\"username\" required>" +
+        "<label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>" +
+        "<button type=\"submit\">Sign in</button><div id=\"err\"></div></form>" +
+        "<script>document.getElementById('f').addEventListener('submit',async function(e){e.preventDefault();const err=document.getElementById('err');err.textContent='';" +
+        "try{const r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('u').value,password:document.getElementById('p').value})});" +
+        "const d=await r.json().catch(function(){return null});if(r.ok&&d&&d.ok){location.href=location.pathname.replace(/login\\/$/,'');return;}err.textContent=(d&&d.error)||('HTTP '+r.status);}catch(x){err.textContent=x.message;}});</script></body></html>";
+}
+
+// ── route handlers ────────────────────────────────────────────────────────────
+
+share_resolve_or_404(host, invite_token) {
+    resolved = share_find_by_token(host, invite_token);
+    if(!resolved)
+        return None;
+    if(!resolved.config.enabled)
+        return None;
+    return resolved;
+}
+
+share_static_file(root, rel) {
+    rel = std.string(rel ?? "").replace("\\", "/");
+    if(!rel || rel.find("..") >= 0 || rel.starts("/"))
+        return None;
+    allowed = false;
+    for(a : ["dashboard.js", "dashboard.css", "components/nodeapi.js", "components/minimd.js", "components/theme.css", "components/icons.css", "components/utils.js"]) {
+        if(rel == a)
+            allowed = true;
+    }
+    if(!allowed)
+        return None;
+    path = root + "/" + rel;
+    if(!fileio.exists(path))
+        return None;
+    text = fileio.read_string(path);
+    if(fileio.file_ext(rel).lowercase() == "css")
+        return [body = text, type = "text/css; charset=utf-8"];
+    return [body = text, type = "application/javascript; charset=utf-8"];
+}
+
+share_pass(api_router, req, node_token, method, target, body = None, query = None) {
+    headers = [];
+    if(node_token)
+        headers["x-api-token"] = std.string(node_token);
+    r = api_router.dispatch(method, target, body, query, headers);
+    return share_response(std.int(r.status_code), std.string(r.body));
+}
+
+share_sse(http, api_router, node, req, writer, workspace_id, sid, node_token) {
+    manager = node.registry.manager;
+    s = manager.get_session(sid);
+    if(!s || std.string(s.workspace_id) != workspace_id) {
+        writer.write_header(404, "application/json; charset=utf-8", node_api_headers());
+        writer.write(std.string([ok = json.bool(false), error = "Unknown session"]));
+        writer.end();
+        return;
+    }
+    if(!writer.write_header(200, "text/event-stream", node_api_headers([
+        "Content-Type" = "text/event-stream; charset=utf-8",
+        "Cache-Control" = "no-cache",
+        "Connection" = "keep-alive",
+        "X-Accel-Buffering" = "no",
+    ])))
+        return;
+    writer.write_sse(std.string([session_id = sid, status = "connected"]), "status");
+    last_seq = node_api_int(req.query_params, "since", 0);
+    last_ping = std.millis();
+    for(1) {
+        if(!writer.is_client_alive())
+            break;
+        s = manager.get_session(sid);
+        if(!s)
+            break;
+        events = manager.session_events(sid);
+        sent = false;
+        for(e : events) {
+            if(e.seq > last_seq) {
+                last_seq = e.seq;
+                payload = e.copy();
+                payload.erase("type");
+                writer.write_sse(payload.compact_string(), std.string(e.type));
+                sent = true;
+            }
+        }
+        if(std.string(s.status) == "done" || std.string(s.status) == "failed" || std.string(s.status) == "question" || std.string(s.status) == "stopped")
+            break;
+        if(!sent && std.millis() - last_ping > 15000) {
+            writer.write(": ping\n\n");
+            last_ping = std.millis();
+        }
+        std.sleep(100);
+    }
+    writer.end();
+}
+
+share_api(host, api_router, node_token, cfg, req, writer, invite_token, workspace_id, auth_account) {
+    method = std.string(req.method ?? "GET");
+    path = std.string(req.matches[1] ?? "");
+    segs = path.split("/");
+    manager = host.registry.manager;
+
+    if(segs.size() == 3 && segs[2] == "scope" && method == "GET")
+        return share_response(200, node_api_ok(share_scope_state(host, workspace_id, cfg, auth_account)).body);
+
+    if(segs.size() == 3 && segs[2] == "nodes" && method == "GET")
+        return share_response(200, node_api_ok([nodes = [share_node_self(host, workspace_id)], rev = 0]).body);
+
+    if(segs.size() == 3 && segs[2] == "settings" && method == "GET")
+        return share_response(200, node_api_ok([max_sessions = manager.max_sessions()]).body);
+
+    if(segs.size() == 3 && segs[2] == "stats" && method == "GET")
+        return share_response(200, node_api_ok(share_stats(manager, workspace_id)).body);
+
+    if(segs.size() == 3 && segs[2] == "workspaces" && method == "GET") {
+        record = host.registry.record(workspace_id);
+        return share_response(200, node_api_ok([
+            tree = [],
+            workspaces = [share_ws_record(record)],
+            settings = [max_sessions = manager.max_sessions()],
+            stats = share_stats(manager, workspace_id),
+            projects_dir = "",
+            general = None,
+        ]).body);
+    }
+
+    if(segs.size() == 3 && segs[2] == "workspaces" && method == "POST") {
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return share_response(400, node_api_err("Invalid request body").body);
+        title = node_api_get(body, "title");
+        mode = node_api_get(body, "mode", "normal");
+        prompt = node_api_get(body, "prompt");
+        role = node_api_get(body, "role", "adaptive");
+        effort = node_api_get(body, "reasoning_effort", "medium");
+        res = manager.create_session(workspace_id, title, mode, prompt, role, effort, "web");
+        if(!res.ok)
+            return share_response(409, node_api_err(res.error, 409).body);
+        return share_response(200, node_api_ok(res.session).body);
+    }
+
+    if(segs.size() == 4 && segs[2] == "workspaces" && method == "GET") {
+        if(std.string(segs[3]) != workspace_id)
+            return share_response(404, node_api_err("unknown workspace", 404).body);
+        w = host.registry.get(workspace_id);
+        record = host.registry.record(workspace_id);
+        goals = [];
+        if(w && w.scheduler) {
+            try { goals = w.scheduler.overview(); } catch(e) {}
+        }
+        return share_response(200, node_api_ok([
+            workspace = share_ws_record(record),
+            sessions = manager.list_sessions(workspace_id),
+            architecture = None,
+            goals = goals,
+            tasks = manager.host_tasks(workspace_id),
+            scheduled_prompts = w && w.prompts ? w.prompts.overview() : [],
+        ]).body);
+    }
+
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "sessions") {
+        if(method == "GET")
+            return share_response(200, node_api_ok(manager.list_sessions(workspace_id)).body);
+        if(method == "POST") {
+            body = node_api_body(req);
+            if(std.is_none(body))
+                return share_response(400, node_api_err("Invalid request body").body);
+            res = manager.create_session(workspace_id, node_api_get(body, "title"), node_api_get(body, "mode", "normal"), node_api_get(body, "prompt"), node_api_get(body, "role", "adaptive"), node_api_get(body, "reasoning_effort", "medium"), "web");
+            if(!res.ok)
+                return share_response(409, node_api_err(res.error, 409).body);
+            return share_response(200, node_api_ok(res.session).body);
+        }
+        return share_response(404, node_api_err("Not found", 404).body);
+    }
+
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "tasks" && method == "GET") {
+        w = host.registry.get(workspace_id);
+        goals = [];
+        if(w && w.scheduler) {
+            try { goals = w.scheduler.overview(); } catch(e) {}
+        }
+        return share_response(200, node_api_ok([
+            goals = goals,
+            sessions = manager.host_tasks(workspace_id),
+            templates = [],
+            scheduled_prompts = w && w.prompts ? w.prompts.overview() : [],
+        ]).body);
+    }
+
+    if(segs.size() == 6 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "tasks" && segs[5] != "") {
+        tid = std.string(segs[5]);
+        s = manager.get_session(tid);
+        if(!s || std.string(s.workspace_id) != workspace_id)
+            return share_response(404, node_api_err("unknown task", 404).body);
+        body = None;
+        if(method == "PUT") {
+            body = node_api_body(req);
+            if(std.is_none(body))
+                return share_response(400, node_api_err("Invalid request body").body);
+        }
+        return share_pass(api_router, req, node_token, method, "/api/workspaces/" + workspace_id + "/tasks/" + tid, body);
+    }
+
+    if(segs.size() == 4 && segs[2] == "tasks" && segs[3] == "overview" && method == "GET") {
+        w = host.registry.get(workspace_id);
+        goals = [];
+        if(w && w.scheduler) {
+            try { goals = w.scheduler.overview(); } catch(e) {}
+        }
+        return share_response(200, node_api_ok([workspaces = [[id = workspace_id, name = w ? std.string(w.name) : "", goals = goals, sessions = manager.host_tasks(workspace_id)]]]).body);
+    }
+
+    if(segs.size() == 3 && segs[2] == "live" && method == "GET") {
+        since = node_api_int(req.query_params, "since", 0);
+        wait_ms = node_api_int(req.query_params, "wait", 0);
+        feed = host.registry.live_feed().wait(since, wait_ms, workspace_id);
+        return share_response(200, node_api_ok([
+            rev = feed.rev,
+            tree_rev = 1,
+            sessions = share_filter_sessions(feed.sessions, workspace_id),
+            stats = share_stats(manager, workspace_id),
+            settings = [max_sessions = manager.max_sessions()],
+            notifications = 0,
+            goals_rev = feed.goals_rev,
+        ]).body);
+    }
+
+    if(segs.size() == 4 && segs[2] == "sessions") {
+        sid = std.string(segs[3]);
+        s = manager.get_session(sid);
+        if(!s || std.string(s.workspace_id) != workspace_id)
+            return share_response(404, node_api_err("unknown session", 404).body);
+        query = std.is_json(req.query_params) ? req.query_params : None;
+        return share_pass(api_router, req, node_token, method, "/api/sessions/" + sid, None, query);
+    }
+
+    if(segs.size() == 5 && segs[2] == "sessions") {
+        sid = std.string(segs[3]);
+        action = std.string(segs[4]);
+        s = manager.get_session(sid);
+        if(!s || std.string(s.workspace_id) != workspace_id)
+            return share_response(404, node_api_err("unknown session", 404).body);
+        if(action == "events" && method == "GET")
+            return share_pass(api_router, req, node_token, "GET", "/api/sessions/" + sid + "/events", None, req.query_params);
+        if(action == "prompt" || action == "mode" || action == "effort" || action == "stop") {
+            body = None;
+            if(method == "POST") {
+                body = node_api_body(req);
+                if(std.is_none(body))
+                    return share_response(400, node_api_err("Invalid request body").body);
+            }
+            return share_pass(api_router, req, node_token, method, "/api/sessions/" + sid + "/" + action, body);
+        }
+    }
+
+    if(segs.size() == 3 && segs[2] == "logout" && method == "POST") {
+        val = share_request_cookie(req, share_cookie_name(workspace_id));
+        kept = [];
+        for(s : cfg.sessions) {
+            if(std.string(s.id) != val)
+                kept.push_back(s);
+        }
+        cfg.sessions = kept;
+        share_config_save(workspace_id, cfg);
+        cookie = share_cookie_header(workspace_id, invite_token, "", 0, share_is_secure(req));
+        return share_response(200, node_api_ok([ok = json.bool(true)]).body, ["Set-Cookie" = cookie]);
+    }
+
+    return share_response(404, node_api_err("Not found", 404).body);
+}
+
+// ── registration ──────────────────────────────────────────────────────────────
+
+share_register(http, node, api_router, node_token, registry, web_root) {
+    // dashboard root: index.html (redirect to the login page when login mode is on)
+    http.route("GET", "^/share/([0-9a-zA-Z_-]+)(/index.html)?/?$", [node, web_root](req, writer) {
+        invite_token = std.string(req.matches[0]);
+        resolved = share_resolve_or_404(node, invite_token);
+        if(!resolved)
+            return share_response(404, node_api_err("Not found", 404).body);
+        wsid = std.string(resolved.workspace_id);
+        cfg = resolved.config;
+        auth = share_auth(wsid, cfg, req, std.millis());
+        if(!auth.ok) {
+            loc = "/share/" + invite_token + "/login";
+            return share_response(302, "", ["Location" = loc]);
+        }
+        if(std.string(cfg.mode) == "login")
+            share_config_save(wsid, cfg);
+        body = fileio.read_string(web_root + "/index.html");
+        return share_html(200, body);
+    });
+
+    // login page + login POST
+    http.route("GET", "^/share/([0-9a-zA-Z_-]+)/login$", [node](req, writer) {
+        invite_token = std.string(req.matches[0]);
+        resolved = share_resolve_or_404(node, invite_token);
+        if(!resolved)
+            return share_response(404, node_api_err("Not found", 404).body);
+        return share_html(200, share_login_page());
+    });
+
+    http.route("POST", "^/share/([0-9a-zA-Z_-]+)/login$", [node, http](req, writer) {
+        invite_token = std.string(req.matches[0]);
+        resolved = share_resolve_or_404(node, invite_token);
+        if(!resolved)
+            return share_response(404, node_api_err("Not found", 404).body);
+        if(std.string(resolved.config.mode) != "login")
+            return share_response(400, node_api_err("This share is public, no login is used.").body);
+        wsid = std.string(resolved.workspace_id);
+        cfg = resolved.config;
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return share_response(400, node_api_err("Invalid request body").body);
+        ip = std.string(req.client_ip ?? "");
+        now = std.millis();
+        th = share_login_throttle(ip, now);
+        if(!th.ok)
+            return share_response(429, node_api_err(th.reason, 429).body, ["Retry-After" = "60"]);
+        std.sleep(100 + std.int(std.millis() % 300));
+        username = node_api_get(body, "username");
+        password = node_api_get(body, "password");
+        acct = share_account_find(cfg, username);
+        ok = false;
+        if(acct) {
+            try { ok = http.verify_password(password, std.string(acct.password_hash)) ? true : false; } catch(e) { ok = false; }
+        } else {
+            try { http.verify_password(password, "pbkdf2$sha256$100000$0000000000000000$0000000000000000000000000000000000000000000000000000000000000000"); } catch(e) {}
+        }
+        if(!ok) {
+            share_login_failed(ip, std.millis());
+            return share_response(401, node_api_err("Wrong username or password.", 401).body);
+        }
+        share_login_success(ip);
+        sid = std.random_hash(32);
+        cfg.sessions.push_back([id = sid, account = username, created = now, last_used = now, ip = ip]);
+        share_config_save(wsid, cfg);
+        cookie = share_cookie_header(wsid, invite_token, sid, 1209600, share_is_secure(req));
+        return share_response(200, node_api_ok([username = username]).body, ["Set-Cookie" = cookie]);
+    });
+
+    // the scoped JSON API and the session stream, all server-side filtered
+    http.route("*", "^/share/([0-9a-zA-Z_-]+)(/api/.*)$", [node, http, api_router, node_token, web_root](req, writer) {
+        invite_token = std.string(req.matches[0]);
+        resolved = share_resolve_or_404(node, invite_token);
+        if(!resolved)
+            return share_response(404, node_api_err("Not found", 404).body);
+        wsid = std.string(resolved.workspace_id);
+        cfg = resolved.config;
+        now = std.millis();
+        auth = share_auth(wsid, cfg, req, now);
+        if(!auth.ok)
+            return share_response(401, node_api_err("Login required", 401).body);
+        if(std.string(cfg.mode) == "login")
+            share_config_save(wsid, cfg);
+        path = std.string(req.matches[1]);
+        if(path.ends("/stream") && std.string(req.method) == "GET" && path.starts("/api/sessions/")) {
+            sid = path.removeprefix("/api/sessions/").removesuffix("/stream");
+            share_sse(http, api_router, node, req, writer, wsid, sid, node_token);
+            return;
+        }
+        return share_api(node, api_router, node_token, cfg, req, writer, invite_token, wsid, auth.account);
+    });
+
+    // static assets under the invite link (login gated in login mode)
+    http.route("GET", "^/share/([0-9a-zA-Z_-]+)/([a-zA-Z0-9_./-]+)$", [node, http, web_root](req, writer) {
+        invite_token = std.string(req.matches[0]);
+        rel = std.string(req.matches[1]);
+        resolved = share_resolve_or_404(node, invite_token);
+        if(!resolved)
+            return share_response(404, node_api_err("Not found", 404).body);
+        wsid = std.string(resolved.workspace_id);
+        cfg = resolved.config;
+        auth = share_auth(wsid, cfg, req, std.millis());
+        if(!auth.ok)
+            return share_response(401, node_api_err("Login required", 401).body);
+        file = share_static_file(web_root, rel);
+        if(!file)
+            return share_response(404, node_api_err("Not found", 404).body);
+        h = node_api_headers();
+        h["Content-Type"] = std.string(file.type);
+        return [status_code = 200, headers = h, body = std.string(file.body)];
+    });
+
+}
+
+// Admin API: the normal dashboard edits a workspace's share settings with the
+// node api token. Only registered where a web server (hashing) exists.
+share_admin_register(server, host, api_token, http) {
+    api_token = std.string(api_token ?? "");
+
+    server.route("GET", "^/api/workspaces/([0-9a-zA-Z_-]+)/share$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        wsid = std.string(req.matches[0]);
+        if(!host.registry.record(wsid))
+            return node_api_err("unknown workspace", 404);
+        cfg = share_config_load(wsid);
+        return node_api_ok(share_public(wsid, cfg));
+    });
+
+    server.route("PUT", "^/api/workspaces/([0-9a-zA-Z_-]+)/share$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        wsid = std.string(req.matches[0]);
+        if(!host.registry.record(wsid))
+            return node_api_err("unknown workspace", 404);
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return node_api_err("Invalid request body");
+        cfg = share_config_load(wsid);
+        if(body.has("enabled")) {
+            v = std.string(body.enabled).lowercase();
+            cfg.enabled = v == "1" || v == "true" || v == "yes";
+        }
+        if(body.has("mode")) {
+            m = node_api_get(body, "mode").strip().lowercase();
+            if(m != "public" && m != "login")
+                return node_api_err("mode must be public or login", 400);
+            cfg.mode = m;
+        }
+        if(body.has("regenerate")) {
+            v = std.string(body.regenerate).lowercase();
+            if(v == "1" || v == "true" || v == "yes") {
+                cfg.token = std.random_hash(24);
+                cfg.sessions = [];
+            }
+        }
+        if(cfg.enabled && !cfg.token)
+            cfg.token = std.random_hash(24);
+        if(!share_config_save(wsid, cfg))
+            return node_api_err("could not save share settings", 500);
+        return node_api_ok(share_public(wsid, cfg));
+    });
+
+    server.route("POST", "^/api/workspaces/([0-9a-zA-Z_-]+)/share/accounts$", [host, api_token, http](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        wsid = std.string(req.matches[0]);
+        if(!host.registry.record(wsid))
+            return node_api_err("unknown workspace", 404);
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return node_api_err("Invalid request body");
+        cfg = share_config_load(wsid);
+        res = share_account_add(cfg, node_api_get(body, "username"), node_api_get(body, "password"), http);
+        if(!res.ok)
+            return node_api_err(res.error, 400);
+        if(!share_config_save(wsid, cfg))
+            return node_api_err("could not save the account", 500);
+        return node_api_ok(share_public(wsid, cfg));
+    });
+
+    server.route("DELETE", "^/api/workspaces/([0-9a-zA-Z_-]+)/share/accounts/([a-zA-Z0-9_.-]+)$", [host, api_token](req, writer) {
+        if(!node_api_authorized(req, api_token))
+            return node_api_err("Unauthorized", 401);
+        wsid = std.string(req.matches[0]);
+        username = std.string(req.matches[1]);
+        if(!host.registry.record(wsid))
+            return node_api_err("unknown workspace", 404);
+        cfg = share_config_load(wsid);
+        if(!share_account_delete(cfg, username))
+            return node_api_err("unknown account", 404);
+        // sessions of a deleted account are revoked
+        kept = [];
+        for(s : cfg.sessions) {
+            if(std.string(s.account) != username)
+                kept.push_back(s);
+        }
+        cfg.sessions = kept;
+        share_config_save(wsid, cfg);
+        return node_api_ok(share_public(wsid, cfg));
+    });
+}

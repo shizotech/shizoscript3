@@ -98,6 +98,24 @@ try {
 }
 catch(e) {}
 
+// #1111: user model configs live in Configs/miniagent/modelconfigs/
+user_default = model_config_default_path("");
+check("default user config in modelconfigs", user_default.find("modelconfigs") >= 0 && user_default.ends("default_model.json"), user_default);
+user_named = model_config_default_path("gpu");
+check("plain-name config saves in modelconfigs", user_named.find("modelconfigs") >= 0 && user_named.ends("gpu.json"), user_named);
+cands = model_config_candidates("gpu");
+has_new = false;
+has_legacy = false;
+for(c : cands) {
+	cs = std.string(c);
+	if(cs.find("modelconfigs") >= 0)
+		has_new = true;
+	if(cs.find("Configs") >= 0 && cs.find("modelconfigs") < 0)
+		has_legacy = true;
+}
+check("plain-name candidates search modelconfigs", has_new, "");
+check("plain-name candidates keep the legacy path", has_legacy, "");
+
 tmp.close();
 
 std.print("\n", passed, " passed, ", failed, " failed\n");

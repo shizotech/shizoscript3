@@ -19,6 +19,9 @@
  */
 const NodeApi = (() => {
   const KEY = 'miniagent_api_token';
+  const shareBase = (() => {
+    try { const m = String(window.location.pathname || '').match(/^\/share\/[0-9a-zA-Z_-]+/); return m ? m[0] : ''; } catch (e) { return ''; }
+  })();
 
   function param(name) {
     try {
@@ -63,6 +66,7 @@ const NodeApi = (() => {
   // '' for the node the page comes from, '/api/nodes/<id>' for another one
   function prefixOf(nodeId) {
     const id = String(nodeId || '');
+    if (shareBase) return shareBase;
     return (!id || id === 'local') ? '' : '/api/nodes/' + encodeURIComponent(id);
   }
 
@@ -72,6 +76,7 @@ const NodeApi = (() => {
     if (opts && opts.signal) init.signal = opts.signal;
     const res = await fetch(prefix + path, init);
     if (res.status === 401 && retry) {
+      if (shareBase) { window.location.href = shareBase + '/login'; throw new Error('Login required'); }
       if (await askToken()) return call(prefix, method, path, body, opts, false);
     }
     let data = null;
@@ -102,6 +107,7 @@ const NodeApi = (() => {
 
   return {
     token, headers,
+    shareBase,
     at: make,
     node: base.node,
     url: base.url,

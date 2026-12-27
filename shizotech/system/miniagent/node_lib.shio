@@ -32,6 +32,8 @@
 #include "node_peers"
 #include "gateway_config"
 #include "model_config_cli"
+#include "endpoint_config"
+#include "share"
 #include "goal_engine"
 
 NODE_REQUEST_POLL_MS = 100;
@@ -478,6 +480,7 @@ class Node {
         node_api_register(table, this, this.cfg, 0, this.api_token, true);
         workspaces_api_register(table, this.cfg, this.api_token, registry);
         gateway_api_register(table, this, this.api_token);
+        endpoint_api_register(table, this, this.api_token);
         table.start();
 
         this.api_table = table;
@@ -599,6 +602,8 @@ class Node {
 
         workspaces_api_register(server, this.cfg, this.api_token, registry);
         gateway_api_register(server, this, this.api_token);
+        endpoint_api_register(server, this, this.api_token);
+        share_admin_register(server, this, this.api_token, server.server);
 
         this.api = server;
         this.api_table = server;

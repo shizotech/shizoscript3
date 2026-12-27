@@ -25,6 +25,8 @@
 #include "workspaces"
 #include "node_peers"
 #include "gateway_config"
+#include "endpoint_config"
+#include "share"
 
 WEB_UI_DEFAULT_PORT = 13337;
 WEB_UI_ROOT = __DIR__ + "/web";
@@ -338,6 +340,9 @@ web_ui_start(node, cfg, opts, registry = None) {
 
 	runtime = workspaces_api_register(server, cfg, token, registry);
 	gateway_api_register(server, node, token);
+	endpoint_api_register(server, node, token);
+	share_admin_register(server, node, token, server.server);
+	share_register(server.server, node, server, token, registry, WEB_UI_ROOT);
 
 	board = None;
 	try {

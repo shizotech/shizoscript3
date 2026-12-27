@@ -100,8 +100,9 @@ Routes:
 - `GET /api/stats` => active and queued sessions, running processes, token usage and a `session_status` map keyed by
   session ID.
 - `GET /api/live?since=<rev>&wait=<ms>&workspace=<id>` => the live feed, below.
-- `GET /api/tasks/overview` => `{workspaces: [{id, name, goals, sessions}]}`, the tasks of every
-  workspace in one answer (the "All tasks" view asks each node once).
+- `GET /api/tasks/overview` => `{workspaces: [{id, name, goals, sessions}]}`, the tasks of every workspace in one answer (the "All tasks" view asks each node once).
+- `GET /api/workspaces/<id>/scheduled-prompts` => `{scheduled_prompts: [...]}`; `POST` body `{prompt, due, session_id?, mode?, title?, reasoning_effort?}` adds a pending prompt due at epoch seconds `due`; `DELETE /api/workspaces/<id>/scheduled-prompts/<prompt_id>` cancels it (`PromptScheduler`, below).
+- `GET / PUT /api/workspaces/<id>/share`, `POST /api/workspaces/<id>/share/accounts`, `DELETE /api/workspaces/<id>/share/accounts/<username>` — admin sharing API and account management over HTTP (`share.shio`, below).
 
 `origin` says who started the session: `web` (a route of this API over HTTP), `net` (a gateway
 or another node, `ai_task_add` / `ai_request`), empty (a scheduled goal, a tool of an agent).
@@ -153,6 +154,54 @@ looks at the state every 250 ms and counts `rev` up when it differs:
 
 The same route works for another node through `/api/nodes/<id>/api/live`.
 
+### Scheduled prompts (#1114)
+
+`PromptScheduler` is the per-workspace scheduler for prompts a user writes in the dashboard to send
+later. Pending records live in `<workspace>/.megamind/scheduled_prompts.json`:
+
+```json
+{"id":"sp-…","prompt":"…","due":1792300000,"created":1792200000,
+ "session_id":"…","mode":"normal","title":"…","reasoning_effort":"medium","status":"pending"}
+```
+
+A due prompt is delivered into `session_id` when that session still exists in the workspace
+(the conversation continues), otherwise it starts a new session with `origin = "schedule"`.
+A restart fires an overdue prompt once when the scheduler loads; non-pending records are trimmed
+to the most recent 20. The dashboard Schedule dialog sends `due` as an epoch-second value based on
+"in N hours" or a date/time picker and lists the pending prompts as Scheduled cards with Cancel.
+
+### Sharing a workspace (#1110)
+
+Every real workspace can be exposed as an invite link `/share/<token>/` through the node's HTTP
+server. Settings and sessions live in `<miniagent_home>/shares/<workspace_id>.json`:
+
+```json
+{"enabled":true,"mode":"public|login","token":"…",
+ "accounts":[{"username":"…","password_hash":"pbkdf2$…","created":1792200000000}],
+ "sessions":[{"id":"…","account":"…","created":1792200000000,"last_used":1792200000000,"ip":"…"}]}
+```
+
+- `mode = "public"`: anyone with the link sees the limited dashboard; no login page is required.
+- `mode = "login"`: the root link redirects to `/share/<token>/login`. Passwords are hashed and
+  verified with the web server's PBKDF2 implementation; login adds a small random delay, allows
+  10 submits per IP per minute, and temporarily bans an IP for 10 minutes after 3 consecutive
+  failures. A successful login sets an HttpOnly `SameSite=Lax` cookie for the invite path
+  (`Max-Age` 2 weeks) backed by a stored server-side session. Sessions expire and are revoked
+  after 14 days without a valid use (sliding `last_used`); regenerating the invite revokes all
+  sessions, deleting an account revokes its sessions.
+- **Server-side scoping**: the share API proxies only that workspace's routes (`/api/scope`,
+  `/api/workspaces`, workspace detail/sessions/tasks, `/api/tasks/overview`, `/api/live`,
+  `/api/stats`, `/api/settings`, `/api/logout`, session detail/prompt/mode/effort/stop/delete/events
+  and `/api/scope`), rewrites workspace identifiers, filters session/task/live rows, and serves
+  its own SSE stream with an owner check. Before a valid login in login mode only the generic
+  login page and assets answer; no workspace data leaks. Static assets are limited to the
+  dashboard files and components.
+- The owner's normal dashboard has a **Share** button (`#shareDialog`) to enable sharing, choose
+  public or login access, show/copy the link, add/update or delete accounts, save, or regenerate
+  the token. The shared dashboard detects `/share/<token>` from `location.pathname`, hides
+  workspace administration, other workspaces, Settings and the Tasks/Architecture tabs, and shows
+  only the shared workspace's chats with full interaction.
+
 ## Session agent protocol
 
 `workspace_agent.shio` runs in the workspace directory, with `--workspace`, `--config-spec`,
@@ -196,7 +245,7 @@ For a workspace `W`, `W.scheduler` owns the scheduler and `W.board` owns the boa
 - `ArchitectureBoard(W, W.path + "/.megamind/architecture", role)`
 - `GoalScheduler(W.path + "/.agentspace", W, [workspace_id = W.id])`
 
-`Workspace` holds the registry's shared `manager`, plus its `board`, `scheduler`, `cfg` and
+`Workspace` holds the registry's shared `manager`, plus its `board`, `scheduler`, `prompts`, `cfg` and
 `token`; it starts and stops its scheduler and its workspace sessions. `WorkspaceRegistry` owns
 `store`, `manager`, the `workspaces` map, `cfg` and `token`, starts every real workspace scheduler
 in `start_all_schedulers()`, and stops them plus active session workers in `stop()`. `Node` owns the registry and its own `goals` scheduler;

@@ -96,10 +96,16 @@ Plain names are searched in this order:
 
 1. current working directory (`gpu.json`)
 2. `.agent/configs/gpu.json`
-3. the default ShizoScript config directory
+3. the user model config directory `Configs/miniagent/modelconfigs/` (`gpu.json`)
+   (files of older installs in `Configs/miniagent/gpu.json` are still read)
 
-New plain-name configs are created in the current working directory, so a project
-can carry its own endpoint files.
+New plain-name configs are saved in `Configs/miniagent/modelconfigs/` (the default
+config is `.../modelconfigs/default_model.json`), next to other nodes' endpoints
+(#1111). The web interface's Settings dialog lists these files as **Model
+endpoints** — `GET / POST /api/endpoints`, `PUT /api/endpoints/active`,
+`DELETE /api/endpoints/<name>` (tokens are write-only). With `--node --web` the
+console setup is skipped: the node starts without an endpoint, refuses sessions
+with "No model endpoint configured" and opens Settings so one can be added.
 
 Useful CLI commands:
 
@@ -184,7 +190,20 @@ page internals.
 * **Settings** (per node) Ã¢â‚¬â€ how many sessions may run at once, and the **Telegram gateway**:
   bot token, name, model config, "start the gateway with this node". A node with that switched
   on starts the gateway as a process of its own and restarts it when it ends
-  (`gateway_config.shio`; `--no-gateway` leaves it off for one run).
+  (`gateway_config.shio`; `--no-gateway` leaves it off for one run). The same dialog edits the
+  node's **Model endpoints** (`Configs/miniagent/modelconfigs/<name>.json`): add/update endpoints,
+  select the active one, delete them; a node started with `--node --web` and no endpoint opens
+  Settings automatically. The JSON API is `GET/POST /api/endpoints`, `PUT /api/endpoints/active`,
+  `DELETE /api/endpoints/<name>` (`endpoint_config.shio`).
+* **Share** (per workspace) Ã¢â‚¬â€ the **Share** button opens the invite settings of the selected
+  workspace (`share.shio`): enable a link `/share/<token>/`, choose public or login-gated access,
+  manage username/password accounts, copy the link or regenerate the token. The shared dashboard
+  is limited to that workspace's chats and hides Settings, other workspaces and the
+  Tasks/Architecture tabs; filtering is done on the server (`GET/PUT
+  /api/workspaces/<id>/share`, `POST/DELETE .../share/accounts`). Passwords use PBKDF2 with
+  random login delay, submit rate limiting and a temporary IP ban after failures; cookie sessions
+  expire after 14 days without use. Friends should be trusted: an agent in the shared workspace
+  can still change project files when prompted.
 
 With `--api-token` the pages ask for the token once. The JSON API (`node_api.md`,
 `workspace_spec.md`) is the same as with `--webserver --port`, its index is at `/api`.
@@ -545,8 +564,16 @@ Run a test from `system/miniagent`, as written here (`cd system/miniagent && shz
 None needs a model; each prints its checks and ends with exit code 1 when one failed.
 
 ```
-shz model_config_selftest.shio    config paths, cwd search, profiles, save/load
-                                  -> 24 checks
+shz model_config_selftest.shio    config paths, cwd search, profiles, save/load,
+                                  Configs/miniagent/modelconfigs user configs -> 28 checks
+shz endpoint_config_selftest.shio model endpoint files, public listing (tokens
+                                  write-only), save, activation and node/workspace
+                                  cfg_spec update -> 28 checks
+shz share_selftest.shio           workspace share settings, invite lookup, login
+                                  gate / cookie sessions / throttling, account hashing,
+                                  server-side scoping and filtered API -> 47 checks
+shz prompt_schedule_selftest.shio PromptScheduler persistence, due firing, cancel,
+                                  session reuse and overdue restart -> 29 checks
 shz router_selftest.shio        full stack: Router + protocol + role tools, stub nodes,
                                  stub router-agent turn: the failure reason in every
                                  task_state event, the stall watchdog, the refused start

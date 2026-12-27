@@ -271,6 +271,7 @@ if(node_flag_present("--init")) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 cfg = ModelConfig();
+web_ui_mode = node_is_web_ui_mode();
 
 if(model_config_cli_handle_config_commands(
     MODEL_CONFIG_PACKAGE,
@@ -292,6 +293,18 @@ if(std.argvoption("--receptionist-config"))
 if(model_config_cli_has_endpoint_args("worker-")) {
     if(!model_config_cli_make(cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY, "worker-", false, false))
         return;
+} else if(web_ui_mode) {
+    // #1111: --node --web does not ask on the console; the setup is a menu in the
+    // web UI. The node starts with an empty config and refuses sessions until an
+    // endpoint is added and activated (endpoint_config.shio).
+    load_parts = model_config_split_profile(ws_str(cfg_spec));
+    load_path = model_config_resolve_existing(cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
+    loaded = false;
+    if(load_path) {
+        try { loaded = cfg.load_profile(std.string(load_path), load_parts.profile, false); } catch(e) { loaded = false; }
+    }
+    if(!loaded)
+        cfg = ModelConfig();
 } else if(!model_config_cli_get(cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY, true, true, "Node", "config-")) {
     return;
 }
@@ -331,7 +344,6 @@ for(dir : node_flag_values("--workspace")) {
 }
 
 // ── HTTP: the web interface or the JSON API alone ───────────────────────────
-web_ui_mode = node_is_web_ui_mode();
 api_mode = node_is_api_mode();
 http_failed = false;
 

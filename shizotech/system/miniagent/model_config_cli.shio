@@ -31,6 +31,22 @@
 MODEL_CONFIG_PACKAGE = "miniagent";
 MODEL_CONFIG_DEFAULT_KEY = "default_model";
 MODEL_CONFIG_LOCAL_DIR = ".agent/configs/";
+// #1111: model configs live in their own directory (Configs/miniagent/modelconfigs/)
+// so they no longer mix with other miniagent configs (telegram_gateway.json, ...).
+MODEL_CONFIG_SUBDIR = "modelconfigs";
+
+model_config_user_dir(package) {
+	return fileio.file_dir(std.string(std.config_path(package, MODEL_CONFIG_DEFAULT_KEY))) + "/" + MODEL_CONFIG_SUBDIR;
+}
+
+model_config_user_file(package, name) {
+	n = std.string(name ?? "").strip();
+	if(!n)
+		n = MODEL_CONFIG_DEFAULT_KEY;
+	if(fileio.file_ext(n).lowercase() != "json")
+		n += ".json";
+	return model_config_user_dir(package) + "/" + n;
+}
 
 def model_config_cli_endpoint_args(prefix);
 def model_config_cli_has_endpoint_args(prefix);
@@ -127,12 +143,12 @@ model_config_default_path(spec, package = MODEL_CONFIG_PACKAGE, default_key = MO
 	raw = std.string(parts.path).strip();
 
 	if(raw.empty())
-		return std.config_path(package, default_key);
+		return model_config_user_file(package, default_key);
 
 	if(model_config_is_path(raw))
 		return raw;
 
-	return std.wd() + "/" + model_config_with_ext(raw);
+	return model_config_user_file(package, raw);
 }
 
 model_config_add_candidate(list, path) {
@@ -155,6 +171,7 @@ model_config_candidates(spec, package = MODEL_CONFIG_PACKAGE, default_key = MODE
 	c = [];
 
 	if(raw.empty()) {
+		model_config_add_candidate(c, model_config_user_file(package, default_key));
 		model_config_add_candidate(c, std.config_path(package, default_key));
 		return c;
 	}
@@ -176,6 +193,8 @@ model_config_candidates(spec, package = MODEL_CONFIG_PACKAGE, default_key = MODE
 		model_config_add_candidate(c, wd + "/" + MODEL_CONFIG_LOCAL_DIR + raw);
 
 		if(model_config_safe_token(raw)) {
+			model_config_add_candidate(c, model_config_user_file(package, raw));
+			model_config_add_candidate(c, model_config_user_file(package, fileio.pure_name(raw)));
 			model_config_add_candidate(c, std.config_path(package, raw));
 			model_config_add_candidate(c, std.config_path(package, fileio.pure_name(raw)));
 		}
@@ -509,8 +528,9 @@ model_config_cli_list(package = MODEL_CONFIG_PACKAGE, default_key = MODEL_CONFIG
 	model_config_cli_list_dir(std.wd(), "current directory", seen);
 	model_config_cli_list_dir(std.wd() + "/" + MODEL_CONFIG_LOCAL_DIR, ".agent/configs", seen);
 
+	model_config_cli_list_dir(model_config_user_dir(package), "user model config directory", seen);
 	config_dir = fileio.file_dir(std.config_path(package, default_key));
-	model_config_cli_list_dir(config_dir, "user config directory", seen);
+	model_config_cli_list_dir(config_dir, "legacy user config directory", seen);
 }
 
 model_config_cli_handle_config_commands(package = MODEL_CONFIG_PACKAGE, default_key = MODEL_CONFIG_DEFAULT_KEY, prefixes = None) {
