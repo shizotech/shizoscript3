@@ -2,7 +2,7 @@
 import webserver;
 
 server = webserver.http_server(13337);
-server.static("", ".");
+server.static("/", ".");
 server.start();
 
 std.print("http://localhost:13337");	

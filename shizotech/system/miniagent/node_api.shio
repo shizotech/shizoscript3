@@ -245,7 +245,7 @@ node_api_start(host, cfg, port, api_token = "", web_root = "", web_protect = Non
     server = ApiRouter(webserver.http_server(port));
 
     if(web_root)
-        server.static("", web_root, web_protect);
+        server.static("/", web_root, web_protect);
 
     node_api_register(server, host, cfg, port, api_token, web_root ? true : false);
 

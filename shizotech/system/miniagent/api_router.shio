@@ -125,6 +125,10 @@ class ApiRouter {
         if(!server)
             return false;
 
+        prefix = std.string(prefix ?? "");
+        if(!prefix)
+            prefix = "/";
+
         if(protect)
             server.static(prefix, root, protect);
         else

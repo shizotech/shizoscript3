@@ -74,7 +74,7 @@ add_tools(agt)
 	
 				}
 			}
-			server.static("", ".");
+			server.static("/", ".");
 			server.start();
 			
 			std.sleep(500);
