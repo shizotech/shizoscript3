@@ -109,18 +109,25 @@ Telegram gateway (`GET / PUT /api/gateway`; the token field is write-only, the s
 last log lines of the gateway process refresh while the dialog is open) and the model endpoints
 (`GET / POST /api/endpoints`, `PUT /api/endpoints/active`, `DELETE /api/endpoints/<name>`): an
 endpoint is a model config file in `Configs/miniagent/modelconfigs/<name>.json`; the active one
-is used by every new session. With `--node --web` the console setup is skipped — the node starts
-without an endpoint, sessions are refused with "No model endpoint configured" and Settings opens
-automatically so one can be added and activated. Tokens are write-only in the API.
+is used by every new session. The endpoint UI shows an active-endpoint summary and endpoint cards
+with Use / Edit / Delete; the add/edit form keeps the filename fixed while editing, offers
+`Save` and `Save & use`, and lets an edit keep, replace or clear a saved token. The first endpoint
+activates automatically and editing the active endpoint re-applies it. With `--node --web` the
+console setup is skipped — the node starts without an endpoint, sessions are refused with
+"No model endpoint configured" and Settings opens automatically so one can be added. Tokens are
+write-only in the API.
 The selected endpoint is persisted in `Configs/miniagent/active_endpoint.json`; restarting the
 node without `--config` loads it. A selected name whose endpoint file is gone is ignored and
 the default endpoint is used (Settings opens if no endpoint exists). The startup log prints
 the config file that was actually loaded.
 
 The **Share** button in a workspace header opens `#shareDialog` (`share.shio`): enable the
-workspace invite link `/share/<token>/`, choose public or login-gated access, show/copy the link
-(proxy `/share/<token>/` from a public HTTPS server to the node's localhost HTTP server), manage
-username/password accounts (add/update or delete), save and regenerate the token. The shared page
+workspace invite link `/share/<token>/`, choose public or login-gated access, copy the read-only
+link (proxy `/share/<token>/` from a public HTTPS server to the node's localhost HTTP server),
+manage username/password accounts (`Set password` fills the username; account actions also save
+the current access choice), save settings, or regenerate the token while keeping the selected
+mode. The login page posts with the cookie enabled and redirects to `/share/<token>/`; `GET /login`
+also redirects there once authenticated. The shared page
 is detected from `/share/<token>` in `location.pathname` (`components/nodeapi.js`): all API calls
 use the invite prefix, a `401` in login mode goes to the login page, and `body.share-mode` hides
 the workspace controls, Settings, other workspaces and the Tasks/Architecture tabs. The server
@@ -136,8 +143,9 @@ hazard stripe on the sidebar, the LINK / BUSY / WARN lamps in the top bar (`upda
 toggles `on`: LINK = the live feed of this node answers, BUSY = a session generates, WARN = a
 session asks a question or a node stopped answering). The former three layers
 (`ui.css`, `dashboard.css`, `industrial.css`) overrode each other and were replaced by it;
-`prefers-reduced-motion` switches the animations off. Phone width (≤ 900 px): the sidebar
-is an overlay behind the menu button.
+`prefers-reduced-motion` switches the animations off. The sidebar toggle is always in the top bar
+(click it to reopen a collapsed sidebar); phone width (≤ 900 px) makes the sidebar an overlay
+behind that menu button.
 
 Testing the page without a model: a scripted OpenAI-compatible endpoint, two nodes with
 `--data-dir` (the one with `--web` started first, so it owns the ShizoNet port and sees the

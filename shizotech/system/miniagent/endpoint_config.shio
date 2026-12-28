@@ -210,6 +210,11 @@ endpoint_api_register(server, host, api_token = "") {
         res = endpoint_save(node_api_get(body, "name"), body);
         if(!res.ok)
             return node_api_err(res.error, 400);
+        saved = std.string(res.endpoint.name);
+        active = endpoint_active_read();
+        // the first endpoint is active by default; editing the active endpoint applies it
+        if(!active || active == saved)
+            endpoint_activate(host, saved);
         return node_api_ok(endpoint_list());
     });
 

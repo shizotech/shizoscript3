@@ -185,7 +185,10 @@ check(fh.routes.size() >= 5, "share registers routes");
 
 api_route = fh.find("*", "/api/.*)$");
 check(!std.is_none(api_route), "scoped API route is registered");
+login_route = fh.find("POST", "login$");
 check(!std.is_none(fh.find("POST", "login$")), "login POST route is registered");
+login_get = fh.find("GET", "login$");
+check(!std.is_none(login_get), "login GET route is registered");
 index_route = fh.find("GET", "index.html)");
 check(!std.is_none(index_route), "index route is registered");
 
@@ -198,6 +201,12 @@ check(resp.status_code == 401 && resp.body.contains("Login required") && !resp.b
 req_idx = [method = "GET", matches = [cfg.token], cookies = std.json(), headers = [], is_secure = false];
 resp = index_route.handler(req_idx, None);
 check(resp.status_code == 302 && std.string(resp.headers["Location"]) == "/share/" + cfg.token + "/login", "login mode: index redirects to /login");
+
+// anonymous GET login shows the form and the script that keeps the cookie and leaves login
+req_login_page = [method = "GET", matches = [cfg.token], cookies = std.json(), headers = [], is_secure = false];
+resp = login_get.handler(req_login_page, None);
+check(resp.status_code == 200 && resp.body.contains("Sign in"), "login mode: GET login shows the sign-in page");
+check(resp.body.contains("credentials:'same-origin'") && resp.body.contains("p.slice(0,-6)"), "login page sends cookies and redirects to the invite root");
 
 // login POST with the stub hash creates a session cookie
 cfg.accounts = [[username = "bob", password_hash = "hash:pw", created = 1]];
@@ -220,6 +229,8 @@ cookies[share_cookie_name(wsid)] = sid;
 req_auth = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = cookies, headers = [], is_secure = false];
 resp = api_route.handler(req_auth, None);
 check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "the login cookie authenticates the scoped API");
+resp = login_get.handler([method = "GET", matches = [cfg.token], cookies = cookies, headers = [], is_secure = false], None);
+check(resp.status_code == 302 && std.string(resp.headers["Location"]) == "/share/" + cfg.token + "/", "authenticated GET login redirects to the shared workspace");
 
 // wrong password: 401, no session added
 req_bad = [method = "POST", matches = [cfg.token], body = "{\"username\":\"bob\",\"password\":\"wrong\"}", client_ip = "10.9.9.8", cookies = std.json(), headers = [], is_secure = false];
@@ -232,6 +243,20 @@ share_config_save(wsid, cfg);
 req_pub = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
 resp = api_route.handler(req_pub, None);
 check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "public mode answers the filtered workspace");
+
+// admin API regenerate keeps the current access mode and revokes old sessions
+admin = ApiRouter();
+share_admin_register(admin, host, "", hasher);
+cfg = share_config_load(wsid);
+cfg.enabled = true;
+cfg.mode = "login";
+cfg.token = "old-invite-token";
+cfg.sessions = [[id = "old-session", account = "bob", created = 1, last_used = 1, ip = "10.0.0.1"]];
+share_config_save(wsid, cfg);
+r = admin.dispatch("PUT", "/api/workspaces/" + wsid + "/share", [regenerate = "yes"]);
+check(r.status_code == 200 && r.json.ok, "admin share PUT accepts regenerate", r.body);
+regen = share_config_load(wsid);
+check(regen.mode == "login" && regen.token != "old-invite-token" && regen.sessions.size() == 0, "regenerate keeps the access mode and revokes sessions", r.body);
 
 // cleanup
 p = share_path(wsid);

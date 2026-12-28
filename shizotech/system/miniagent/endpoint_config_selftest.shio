@@ -55,6 +55,7 @@ body = [
 ];
 r = table.dispatch("POST", "/api/endpoints", body);
 check(r.status_code == 200 && r.json.ok, "POST /api/endpoints saves an endpoint", r.body);
+check(r.json.data.active == n1, "saving the first endpoint makes it active", r.body);
 check(r.body.find("secret-token-12345") < 0, "POST response never leaks the token", r.body);
 
 path1 = model_config_user_file(MODEL_CONFIG_PACKAGE, n1);
@@ -91,6 +92,7 @@ check(r.status_code == 200 && r.json.ok, "POST updates an existing endpoint", r.
 saved = fileio.read_json(path1, true);
 check(saved.url == "http://localhost:8002" && saved.token == "secret-token-12345", "update without token keeps the stored token", std.string(saved.token));
 check(saved.name == "m1" && saved.max_tokens == 32000 && saved.max_running_agents == 3, "update without fields keeps model and limits");
+check(!std.is_none(node.cfg) && node.cfg.url == "http://localhost:8002", "editing the active endpoint re-applies it", std.string(node.cfg.url));
 
 r = table.dispatch("POST", "/api/endpoints", [name = n1]);
 check(r.status_code == 400 && !r.json.ok, "POST without url is refused", r.body);

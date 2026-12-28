@@ -388,14 +388,17 @@ share_login_page() {
         "h1{font-size:18px;margin:0 0 14px;color:#e8b04a}label{display:block;font-size:12px;margin:10px 0 4px}" +
         "input{width:100%;box-sizing:border-box;padding:8px;background:#0d0f11;color:#e4d8b8;border:1px solid #3a3528;border-radius:4px}" +
         "button{margin-top:14px;width:100%;padding:9px;background:#e8b04a;color:#101010;border:0;border-radius:4px;font-weight:700;cursor:pointer}" +
-        "#err{color:#e46a5a;font-size:12px;margin-top:10px}</style></head>" +
+        "button:disabled{opacity:0.65;cursor:default}#err{color:#e46a5a;font-size:12px;margin-top:10px}</style></head>" +
         "<body><form class=\"box\" id=\"f\"><h1>Sign in to the shared workspace</h1>" +
         "<label for=\"u\">Username</label><input id=\"u\" name=\"username\" autocomplete=\"username\" required>" +
         "<label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>" +
-        "<button type=\"submit\">Sign in</button><div id=\"err\"></div></form>" +
-        "<script>document.getElementById('f').addEventListener('submit',async function(e){e.preventDefault();const err=document.getElementById('err');err.textContent='';" +
-        "try{const r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('u').value,password:document.getElementById('p').value})});" +
-        "const d=await r.json().catch(function(){return null});if(r.ok&&d&&d.ok){location.href=location.pathname.replace(/login\\/$/,'');return;}err.textContent=(d&&d.error)||('HTTP '+r.status);}catch(x){err.textContent=x.message;}});</script></body></html>";
+        "<button id=\"s\" type=\"submit\">Sign in</button><div id=\"err\"></div></form>" +
+        "<script>const f=document.getElementById('f'),btn=document.getElementById('s'),err=document.getElementById('err');" +
+        "f.addEventListener('submit',async function(e){e.preventDefault();err.textContent='';btn.disabled=true;btn.textContent='Signing in...';" +
+        "try{const r=await fetch(location.pathname,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('u').value,password:document.getElementById('p').value})});" +
+        "const d=await r.json().catch(function(){return null});if(r.ok&&d&&d.ok){const p=location.pathname;const base=p.endsWith('/login')?p.slice(0,-6):p;location.replace(base.endsWith('/')?base:base+'/');return;}" +
+        "err.textContent=(d&&d.error)||('HTTP '+r.status);}catch(x){err.textContent=x.message;}" +
+        "btn.disabled=false;btn.textContent='Sign in';});</script></body></html>";
 }
 
 // ── route handlers ────────────────────────────────────────────────────────────
@@ -687,6 +690,14 @@ share_register(http, node, api_router, node_token, registry, web_root) {
         resolved = share_resolve_or_404(node, invite_token);
         if(!resolved)
             return share_response(404, node_api_err("Not found", 404).body);
+        wsid = std.string(resolved.workspace_id);
+        cfg = resolved.config;
+        auth = share_auth(wsid, cfg, req, std.millis());
+        if(auth.ok) {
+            if(std.string(cfg.mode) == "login")
+                share_config_save(wsid, cfg);
+            return share_response(302, "", ["Location" = "/share/" + invite_token + "/"]);
+        }
         return share_html(200, share_login_page());
     });
 

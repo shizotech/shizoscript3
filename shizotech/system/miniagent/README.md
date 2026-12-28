@@ -173,7 +173,8 @@ page internals.
   it sees on ShizoNet (a gateway shows as a row without workspaces). Under a node its
   workspaces (the node's own one is "General"), under a workspace its sessions. `+` on a node
   makes a workspace **on that node**, `+` on a workspace starts a session. Everything a node
-  shows for itself works for the others: sessions, tasks, architecture, settings.
+  shows for itself works for the others: sessions, tasks, architecture, settings. The sidebar
+  toggle stays in the top bar, so a collapsed sidebar can always be reopened.
 * **Chat** Ã¢â‚¬â€ a session of a workspace. The first prompt starts it. Reasoning is one line (the
   sentence being thought); a click opens the whole text. A tool call is one line with its
   state; a click shows **every parameter and the result**, the square icon opens it in a window
@@ -196,13 +197,18 @@ page internals.
   bot token, name, model config, "start the gateway with this node". A node with that switched
   on starts the gateway as a process of its own and restarts it when it ends
   (`gateway_config.shio`; `--no-gateway` leaves it off for one run). The same dialog edits the
-  node's **Model endpoints** (`Configs/miniagent/modelconfigs/<name>.json`): add/update endpoints,
-  select the active one, delete them; a node started with `--node --web` and no endpoint opens
-  Settings automatically. The JSON API is `GET/POST /api/endpoints`, `PUT /api/endpoints/active`,
-  `DELETE /api/endpoints/<name>` (`endpoint_config.shio`).
+  node's **Model endpoints** (`Configs/miniagent/modelconfigs/<name>.json`): an active-endpoint
+  summary and endpoint cards with **Use / Edit / Delete**, plus an add/edit form (tokens are
+  write-only; an edit can replace or clear a saved token). The first endpoint activates
+  automatically and editing the active endpoint re-applies it. A node started with `--node --web`
+  and no endpoint opens Settings automatically. The JSON API is `GET/POST /api/endpoints`,
+  `PUT /api/endpoints/active`, `DELETE /api/endpoints/<name>` (`endpoint_config.shio`).
 * **Share** (per workspace) Ã¢â‚¬â€ the **Share** button opens the invite settings of the selected
   workspace (`share.shio`): enable a link `/share/<token>/`, choose public or login-gated access,
-  manage username/password accounts, copy the link or regenerate the token. The shared dashboard
+  copy the link (read-only field + Copy), manage username/password accounts (`Set password` fills
+  the username; `Remove` revokes its sessions), save settings or regenerate the link while keeping
+  the selected access mode. Account actions also save the current access choice. Login mode
+  redirects from the sign-in page back to the invite root once the cookie is set. The shared dashboard
   is limited to that workspace's chats and hides Settings, other workspaces and the
   Tasks/Architecture tabs; filtering is done on the server (`GET/PUT
   /api/workspaces/<id>/share`, `POST/DELETE .../share/accounts`). Passwords use PBKDF2 with
@@ -572,11 +578,12 @@ None needs a model; each prints its checks and ends with exit code 1 when one fa
 shz model_config_selftest.shio    config paths, cwd search, profiles, save/load,
                                   Configs/miniagent/modelconfigs user configs -> 28 checks
 shz endpoint_config_selftest.shio model endpoint files, public listing (tokens
-                                  write-only), save, activation and node/workspace
-                                  cfg_spec update, stale active markers -> 29 checks
+                                   write-only), save, activation and node/workspace
+                                   cfg_spec update, stale active markers -> 31 checks
 shz share_selftest.shio           workspace share settings, invite lookup, login
-                                  gate / cookie sessions / throttling, account hashing,
-                                  server-side scoping and filtered API -> 47 checks
+                                   gate / cookie sessions / throttling, account hashing,
+                                   regenerate mode preservation, server-side scoping
+                                   and filtered API -> 53 checks
 shz prompt_schedule_selftest.shio PromptScheduler persistence, due firing, cancel,
                                   session reuse and overdue restart -> 29 checks
 shz router_selftest.shio        full stack: Router + protocol + role tools, stub nodes,

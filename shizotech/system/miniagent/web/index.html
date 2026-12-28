@@ -47,7 +47,7 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btnMobileMenu" class="btn-icon mobile-only" title="Show the sidebar">
+          <button id="btnMobileMenu" class="btn-icon" title="Toggle the sidebar" aria-label="Toggle the sidebar" aria-expanded="true">
             <i class="fa-solid fa-bars"></i>
           </button>
           <div class="title-block">
@@ -242,42 +242,55 @@
           <div id="gatewayStatus" class="gateway-status"></div>
         </fieldset>
 
-        <fieldset class="settings-group">
+        <fieldset class="settings-group endpoint-group">
           <legend>Model endpoints</legend>
           <div class="form-hint">The active endpoint is used by every new session of this node. The files live in <code>Configs/miniagent/modelconfigs/</code>.</div>
+          <div id="endpointActiveSummary" class="endpoint-active-summary"></div>
           <div id="endpointList" class="endpoint-list"></div>
-          <div class="settings-two">
-            <div>
-              <label class="form-label" for="endpointName">Name</label>
-              <input id="endpointName" type="text" autocomplete="off" />
+          <div class="endpoint-editor">
+            <div class="endpoint-editor-head">
+              <div id="endpointEditorTitle" class="endpoint-editor-title">New endpoint</div>
+              <button type="button" id="btnEndpointReset" class="btn btn-small btn-ghost hidden">New endpoint</button>
             </div>
-            <div>
-              <label class="form-label" for="endpointUrl">URL <span class="optional">(OpenAI v1 compatible)</span></label>
-              <input id="endpointUrl" type="text" autocomplete="off" spellcheck="false" />
+            <div class="settings-two">
+              <div>
+                <label class="form-label" for="endpointName">Name</label>
+                <input id="endpointName" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+              <div>
+                <label class="form-label" for="endpointUrl">URL <span class="optional">(OpenAI v1 compatible)</span></label>
+                <input id="endpointUrl" type="text" autocomplete="off" spellcheck="false" />
+              </div>
             </div>
-          </div>
-          <div class="settings-two">
-            <div>
-              <label class="form-label" for="endpointModel">Model</label>
-              <input id="endpointModel" type="text" autocomplete="off" />
+            <div class="settings-two">
+              <div>
+                <label class="form-label" for="endpointModel">Model</label>
+                <input id="endpointModel" type="text" autocomplete="off" />
+              </div>
+              <div>
+                <label class="form-label" for="endpointContext">Context tokens</label>
+                <input id="endpointContext" type="number" min="1" value="128000" />
+              </div>
             </div>
-            <div>
-              <label class="form-label" for="endpointContext">Context tokens</label>
-              <input id="endpointContext" type="number" min="1" value="128000" />
+            <div class="settings-two">
+              <div>
+                <label class="form-label" for="endpointAgents">Max agents <span class="optional">(0 = default)</span></label>
+                <input id="endpointAgents" type="number" min="0" value="0" />
+              </div>
+              <div>
+                <label class="form-label" for="endpointToken">Token <span class="optional">(write-only)</span></label>
+                <input id="endpointToken" type="password" autocomplete="off" spellcheck="false" />
+              </div>
             </div>
-          </div>
-          <div class="settings-two">
-            <div>
-              <label class="form-label" for="endpointAgents">Max agents</label>
-              <input id="endpointAgents" type="number" min="0" value="0" />
+            <label id="endpointClearTokenWrap" class="check-toggle settings-check hidden">
+              <input id="endpointClearToken" type="checkbox" />
+              <span>Clear saved token</span>
+            </label>
+            <div id="endpointTokenHint" class="form-hint"></div>
+            <div class="endpoint-editor-actions">
+              <button type="button" id="btnEndpointSave" class="btn btn-small">Add endpoint</button>
+              <button type="button" id="btnEndpointSaveUse" class="btn btn-small btn-primary">Add &amp; use</button>
             </div>
-            <div>
-              <label class="form-label" for="endpointToken">Token <span class="optional">(write-only)</span></label>
-              <input id="endpointToken" type="password" autocomplete="off" spellcheck="false" />
-            </div>
-          </div>
-          <div class="settings-row">
-            <button type="button" id="btnEndpointSave" class="btn btn-small">Save endpoint</button>
           </div>
         </fieldset>
       </div>
@@ -320,38 +333,52 @@
 
   <!-- share a workspace (#1110) -->
   <div id="shareDialog" class="dialog-backdrop hidden">
-    <div class="dialog">
+    <div class="dialog dialog-share">
       <div class="dialog-head">
         <h2><i class="fa-solid fa-share-nodes"></i> <span id="shareDialogTitle">Share workspace</span></h2>
         <button type="button" class="btn-icon" data-close="shareDialog" title="Close"><i class="fa-solid fa-xmark"></i></button>
       </div>
       <div class="dialog-body">
-        <label class="check-toggle settings-check">
-          <input id="shareEnabled" type="checkbox" />
-          <span>Share this workspace with an invite link</span>
-        </label>
-        <label class="form-label" for="shareMode">Access</label>
-        <select id="shareMode">
-          <option value="public">Public link (anyone with the link)</option>
-          <option value="login">Login required (accounts below)</option>
-        </select>
-        <div class="form-hint" style="margin-top:8px">Invite link: <code id="shareLink"></code></div>
-        <div class="form-hint">Proxy <code>/share/&lt;token&gt;/</code> from your public HTTPS server to this node's HTTP server (localhost). Friends open the link in a browser; the page shows only this workspace's chats.</div>
+        <div class="share-section">
+          <label class="check-toggle settings-check">
+            <input id="shareEnabled" type="checkbox" />
+            <span><strong>Share this workspace</strong> with an invite link</span>
+          </label>
+          <label class="form-label" for="shareMode">Who can open the link</label>
+          <select id="shareMode">
+            <option value="public">Public link — anyone with the link</option>
+            <option value="login">Login required — accounts below</option>
+          </select>
+        </div>
+        <div class="form-label">Invite link</div>
+        <div class="share-link-row">
+          <input id="shareLink" type="text" readonly autocomplete="off" spellcheck="false" placeholder="Enable sharing to get a link" />
+          <button type="button" id="btnShareCopyLink" class="btn btn-small"><i class="fa-solid fa-copy"></i> Copy</button>
+        </div>
+        <div class="form-hint" style="margin-top:6px">Proxy <code>/share/&lt;token&gt;/</code> from your public HTTPS server to this node's HTTP server (localhost). Friends open the link in a browser; the page shows only this workspace's chats.</div>
         <div class="form-hint">Note: an agent inside the shared workspace can still change its project files when prompted. Share with trusted people.</div>
-        <div id="shareAccountsWrap" style="margin-top:10px">
-          <div class="form-label">Accounts</div>
-          <div id="shareAccounts"></div>
-          <div class="settings-two">
-            <div><label class="form-label" for="shareUser">Username</label><input id="shareUser" type="text" autocomplete="off" /></div>
-            <div><label class="form-label" for="sharePass">Password</label><input id="sharePass" type="password" autocomplete="off" /></div>
+        <div id="shareAccountsWrap" class="share-accounts-section">
+          <div class="share-subhead">
+            <div class="form-label" style="margin:0">Accounts</div>
+            <div id="shareAccountsHint" class="form-hint">Used when “Login required” is selected.</div>
           </div>
-          <div class="settings-row"><button type="button" id="btnShareAddAccount" class="btn btn-small">Add / update account</button></div>
+          <div id="shareAccounts" class="share-accounts-list"></div>
+          <div class="share-account-form">
+            <div class="settings-two">
+              <div><label class="form-label" for="shareUser">Username</label><input id="shareUser" type="text" autocomplete="off" /></div>
+              <div><label class="form-label" for="sharePass">Password</label><input id="sharePass" type="password" autocomplete="off" /></div>
+            </div>
+            <div class="share-account-actions">
+              <button type="button" id="btnShareAddAccount" class="btn btn-small">Add account</button>
+            </div>
+            <div id="shareAccountHint" class="form-hint"></div>
+          </div>
         </div>
       </div>
       <div class="dialog-foot">
         <button type="button" class="btn btn-ghost" data-close="shareDialog">Close</button>
-        <button type="button" id="btnShareRegenerate" class="btn btn-ghost">Regenerate link</button>
-        <button type="button" id="btnShareSave" class="btn btn-primary">Save</button>
+        <button type="button" id="btnShareRegenerate" class="btn btn-ghost" title="Create a new invite link; old links and login sessions stop working">Regenerate link</button>
+        <button type="button" id="btnShareSave" class="btn btn-primary">Save changes</button>
       </div>
     </div>
   </div>

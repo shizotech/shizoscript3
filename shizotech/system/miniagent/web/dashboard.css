@@ -339,6 +339,7 @@ select { padding-right: 26px; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border-light); background: var(--surface); color: var(--text); font-weight: 600; transition: background var(--ease), border-color var(--ease), transform 80ms; white-space: nowrap; }
 .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--amber-dim); }
 .btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: default; }
 .btn-primary { background: var(--accent); color: #1a1208; border-color: rgba(0, 0, 0, 0.4); box-shadow: 0 4px 14px rgba(245, 166, 65, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.35); }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: rgba(0, 0, 0, 0.4); }
 .btn-small { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
@@ -399,7 +400,8 @@ select { padding-right: 26px; }
 /* ── dialogs / toasts ── */
 .dialog-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(6, 5, 4, 0.66); backdrop-filter: blur(3px); }
 .dialog { width: min(480px, 100%); max-height: calc(100vh - 40px); display: flex; flex-direction: column; border-radius: 13px; border: 1px solid var(--border-light); background: linear-gradient(180deg, #26201a, #1b1712); box-shadow: var(--shadow-lg); }
-.dialog-wide { width: min(640px, 100%); }
+.dialog-wide { width: min(760px, 100%); }
+.dialog-share { width: min(720px, 100%); }
 .dialog-detail { width: min(1000px, 100%); height: min(760px, calc(100vh - 40px)); }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 16px; border-bottom: 1px solid var(--line); }
 .dialog-head h2 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 9px; min-width: 0; }
@@ -453,15 +455,40 @@ select { padding-right: 26px; }
 }
 
 /* model endpoints (#1111) */
-.endpoint-list { margin: 4px 0 10px 0; }
-.endpoint-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
-.endpoint-row b { min-width: 90px; }
-.endpoint-row .btn-danger { margin-left: auto; }
+.endpoint-active-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 6px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.25); }
+.endpoint-active-summary .tree-sub { white-space: normal; overflow-wrap: anywhere; }
+.endpoint-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 10px; }
+.endpoint-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 11px; border-radius: 9px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.22); }
+.endpoint-card.active { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(245, 166, 65, 0.08), rgba(0, 0, 0, 0.22)); }
+.endpoint-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.endpoint-name { font-size: 14px; overflow-wrap: anywhere; }
+.endpoint-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-family: var(--mono); font-size: 11px; color: var(--text-secondary); }
+.endpoint-meta .endpoint-url { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.endpoint-card-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.endpoint-editor { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.endpoint-editor-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.endpoint-editor-title { font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--amber); }
+.endpoint-editor .form-label { margin: 8px 0 4px; }
+.endpoint-editor input[type="number"] { width: 100%; }
+.endpoint-editor-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
 /* shared invite view (#1110): only chat of the single shared workspace */
 body.share-mode #btnSettings, body.share-mode #btnGlobalTasks, body.share-mode #btnShareWorkspace,
 body.share-mode .tabbar [data-tab="tasks"], body.share-mode .tabbar [data-tab="architecture"],
 body.share-mode [data-act="add-ws"], body.share-mode [data-act="add-sub"], body.share-mode [data-act="del-ws"] { display: none !important; }
 body.share-mode #sidebar .section-head { display: none; }
-.share-account-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
-.share-account-row .btn-danger { margin-left: auto; }
+
+/* share dialog (#1110) */
+.share-section { display: flex; flex-direction: column; gap: 4px; }
+.share-link-row { display: flex; align-items: stretch; gap: 8px; }
+.share-link-row input { flex: 1 1 auto; min-width: 0; font-family: var(--mono); font-size: 12px; }
+.share-link-row .btn { flex: 0 0 auto; }
+.share-accounts-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.share-subhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.share-accounts-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.share-account-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.2); }
+.share-account-name { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+.share-account-row .btn { flex: 0 0 auto; }
+.share-account-form { padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.18); }
+.share-account-form .form-label { margin-top: 0; }
+.share-account-actions { display: flex; justify-content: flex-end; margin-top: 8px; }

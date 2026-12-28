@@ -174,6 +174,11 @@ const state = {
   shareScope: null,          // GET /api/scope of the invite link
   shareNode: '',             // node + workspace of the share dialog
   shareWs: '',
+  shareData: null,           // last share settings response while the dialog is open
+  shareLoaded: false,        // the share dialog controls are populated and usable
+  shareLoadSeq: 0,
+  endpointData: null,        // last GET /api/endpoints response of the settings dialog
+  endpointEdit: '',          // endpoint being edited in the form, '' for a new one
 };
 
 function nd(id) {
@@ -2024,68 +2029,143 @@ function shareDialogTarget() {
   if (!state.shareNode || !state.shareWs) return null;
   return { node: state.shareNode, ws: state.shareWs };
 }
-function renderShareDialog(s) {
+const shareControlIds = ['shareEnabled', 'shareMode', 'shareUser', 'sharePass', 'btnShareCopyLink', 'btnShareAddAccount', 'btnShareSave', 'btnShareRegenerate'];
+function setShareBusy(busy) {
+  shareControlIds.forEach((id) => { const e = $(id); if (e) e.disabled = !!busy; });
+}
+function shareAccountButtonLabel() {
+  const btn = $('btnShareAddAccount');
+  if (!btn) return;
+  const username = $('shareUser').value.trim();
+  const accounts = arr(state.shareData && state.shareData.accounts);
+  const exists = username && accounts.some((a) => String(a.username) === username);
+  btn.textContent = exists ? 'Update password' : 'Add account';
+  $('shareAccountHint').textContent = exists
+    ? 'This username exists; saving replaces its password and signs out its sessions.'
+    : 'Adding an existing username updates its password.';
+}
+function renderShareAccounts(accts) {
+  setHtml($('shareAccounts'), accts.length ? accts.map((a) =>
+    '<div class="share-account-row">' +
+      '<span class="share-account-name"><i class="fa-solid fa-user"></i> <b>' + esc(a.username) + '</b></span>' +
+      '<button type="button" class="btn btn-small btn-ghost" data-share-edit="' + esc(a.username) + '">Set password</button>' +
+      '<button type="button" class="btn btn-small btn-danger" data-share-del="' + esc(a.username) + '">Remove</button>' +
+    '</div>').join('') : '<span class="form-hint">No accounts yet.</span>');
+}
+function renderShareDialog(s, keepForm) {
   const target = shareDialogTarget();
   if (!target) return;
-  $('shareEnabled').checked = truthy(s && s.enabled);
-  $('shareMode').value = (s && s.mode === 'login') ? 'login' : 'public';
+  state.shareData = s || null;
+  state.shareLoaded = !!s;
+  if (!keepForm || !s) {
+    $('shareEnabled').checked = truthy(s && s.enabled);
+    $('shareMode').value = (s && s.mode === 'login') ? 'login' : 'public';
+  }
   const link = s && s.link ? (window.location.origin + s.link) : '';
-  $('shareLink').textContent = link || '(enable sharing to get a link)';
-  const accts = arr(s && s.accounts);
-  setHtml($('shareAccounts'), accts.length ? accts.map((a) =>
-    '<div class="share-account-row"><b>' + esc(a.username) + '</b>' +
-    '<button class="btn btn-small btn-danger" data-share-del="' + esc(a.username) + '">Delete</button></div>').join('') : '<span class="form-hint">No accounts yet.</span>');
+  $('shareLink').value = link;
+  renderShareAccounts(arr(s && s.accounts));
+  setShareBusy(!state.shareLoaded);
+  shareAccountButtonLabel();
 }
 async function loadShareSettings() {
   const target = shareDialogTarget();
   if (!target) return;
-  try { renderShareDialog(await api(target.node).get('/api/workspaces/' + enc(target.ws) + '/share')); }
-  catch (e) { setHtml($('shareAccounts'), '<span class="form-hint">Could not load sharing settings: ' + esc(e.message) + '</span>'); }
+  const seq = ++state.shareLoadSeq;
+  try {
+    const s = await api(target.node).get('/api/workspaces/' + enc(target.ws) + '/share');
+    if (seq !== state.shareLoadSeq) return;
+    renderShareDialog(s);
+  } catch (e) {
+    if (seq !== state.shareLoadSeq) return;
+    state.shareLoaded = false;
+    setShareBusy(true);
+    setHtml($('shareAccounts'), '<span class="form-hint">Could not load sharing settings: ' + esc(e.message) + '</span>');
+  }
 }
 async function openShareDialog() {
   if (state.share || !state.sel.node || !state.sel.ws) return;
   state.shareNode = state.sel.node;
   state.shareWs = state.sel.ws;
+  state.shareData = null;
+  state.shareLoaded = false;
+  state.shareLoadSeq++;
+  $('shareUser').value = '';
+  $('sharePass').value = '';
   const w = workspaceOf(state.sel.node, state.sel.ws);
   setText($('shareDialogTitle'), 'Share workspace' + (w ? ' — ' + w.name : ''));
   renderShareDialog(null);
   openDialog('shareDialog');
   await loadShareSettings();
 }
+function shareFormBody() {
+  return { enabled: $('shareEnabled').checked ? 'true' : 'false', mode: $('shareMode').value };
+}
+function putShareForm(target) {
+  return api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', shareFormBody());
+}
 async function shareSave() {
   const target = shareDialogTarget();
-  if (!target) return;
-  const body = { enabled: $('shareEnabled').checked ? 'true' : 'false', mode: $('shareMode').value };
-  try { renderShareDialog(await api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', body)); toast('Sharing settings saved.', 'success'); }
-  catch (e) { toast('Could not save sharing settings: ' + e.message, 'error'); }
+  if (!target || !state.shareLoaded) return;
+  setShareBusy(true);
+  try {
+    renderShareDialog(await putShareForm(target));
+    toast('Sharing settings saved.', 'success');
+  } catch (e) { setShareBusy(!state.shareLoaded); toast('Could not save sharing settings: ' + e.message, 'error'); }
 }
 async function shareRegenerate() {
   const target = shareDialogTarget();
-  if (!target) return;
+  if (!target || !state.shareLoaded) return;
   if (!window.confirm('Generate a new invite link? Old links and sessions stop working.')) return;
+  // keep the access choice the user currently sees, not the default before load
+  const body = Object.assign(shareFormBody(), { regenerate: 'yes' });
+  setShareBusy(true);
   try {
-    renderShareDialog(await api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', { regenerate: 'yes', enabled: $('shareEnabled').checked ? 'true' : 'false', mode: $('shareMode').value }));
-    toast('A new invite link was generated.', 'success');
-  } catch (e) { toast('Could not regenerate the link: ' + e.message, 'error'); }
+    renderShareDialog(await api(target.node).put('/api/workspaces/' + enc(target.ws) + '/share', body));
+    toast('A new invite link was generated; the access setting was kept.', 'success');
+  } catch (e) { setShareBusy(!state.shareLoaded); toast('Could not regenerate the link: ' + e.message, 'error'); }
 }
 async function shareAddAccount() {
   const target = shareDialogTarget();
-  if (!target) return;
+  if (!target || !state.shareLoaded) return;
   const username = $('shareUser').value.trim();
   const password = $('sharePass').value;
   if (!username || !password) { toast('Enter a username and a password.', 'warn'); return; }
+  setShareBusy(true);
   try {
-    renderShareDialog(await api(target.node).post('/api/workspaces/' + enc(target.ws) + '/share/accounts', { username, password }));
+    // account actions also save the current access choice, so enabling login works at once
+    await putShareForm(target);
+    const res = await api(target.node).post('/api/workspaces/' + enc(target.ws) + '/share/accounts', { username, password });
     $('sharePass').value = '';
+    renderShareDialog(res);
     toast('Account saved.', 'success');
-  } catch (e) { toast('Could not add the account: ' + e.message, 'error'); }
+  } catch (e) { setShareBusy(!state.shareLoaded); toast('Could not add the account: ' + e.message, 'error'); }
+}
+function sharePickAccount(username) {
+  $('shareUser').value = username;
+  $('sharePass').value = '';
+  shareAccountButtonLabel();
+  $('sharePass').focus();
 }
 async function shareDeleteAccount(username) {
   const target = shareDialogTarget();
-  if (!target) return;
+  if (!target || !state.shareLoaded) return;
   if (!window.confirm('Delete the account "' + username + '"? Its sessions are revoked.')) return;
-  try { renderShareDialog(await api(target.node).del('/api/workspaces/' + enc(target.ws) + '/share/accounts/' + enc(username))); toast('Account removed.', 'success'); }
-  catch (e) { toast('Could not remove the account: ' + e.message, 'error'); }
+  setShareBusy(true);
+  try {
+    await putShareForm(target);
+    const res = await api(target.node).del('/api/workspaces/' + enc(target.ws) + '/share/accounts/' + enc(username));
+    renderShareDialog(res);
+    toast('Account removed.', 'success');
+  } catch (e) { setShareBusy(!state.shareLoaded); toast('Could not remove the account: ' + e.message, 'error'); }
+}
+async function copyShareLink() {
+  const link = $('shareLink').value;
+  if (!link) { toast('Enable sharing to get a link first.', 'warn'); return; }
+  try { await navigator.clipboard.writeText(link); toast('Invite link copied.', 'success', 1500); }
+  catch (e) {
+    try { $('shareLink').select(); document.execCommand('copy'); toast('Invite link copied.', 'success', 1500); }
+    catch (e2) { toast('The browser did not allow copying; select the link manually.', 'warn'); }
+  }
 }
 
 /* ── dialogs ── */
@@ -2096,7 +2176,51 @@ function closeDialog(id) {
 }
 
 /* endpoints (#1111): model endpoint files of the node, written in Configs/miniagent/modelconfigs/ */
-async function refreshEndpoints(fill) {
+function endpointFind(name) {
+  const eps = arr(state.endpointData && state.endpointData.endpoints);
+  return eps.find((p) => String(p.name) === String(name)) || null;
+}
+function resetEndpointEditor() {
+  state.endpointEdit = '';
+  $('endpointEditorTitle').textContent = 'New endpoint';
+  $('btnEndpointReset').classList.add('hidden');
+  $('endpointName').disabled = false;
+  $('endpointName').value = '';
+  $('endpointUrl').value = '';
+  $('endpointModel').value = '';
+  $('endpointContext').value = 128000;
+  $('endpointAgents').value = 0;
+  $('endpointToken').value = '';
+  $('endpointToken').placeholder = 'Optional token';
+  $('endpointClearToken').checked = false;
+  $('endpointClearTokenWrap').classList.add('hidden');
+  $('endpointTokenHint').textContent = 'Tokens are write-only: stored in the endpoint file, never shown again.';
+  $('btnEndpointSave').textContent = 'Add endpoint';
+  $('btnEndpointSaveUse').textContent = 'Add & use';
+}
+function editEndpoint(name) {
+  const p = endpointFind(name);
+  if (!p) return;
+  state.endpointEdit = String(p.name);
+  $('endpointEditorTitle').textContent = 'Edit endpoint — ' + p.name;
+  $('btnEndpointReset').classList.remove('hidden');
+  $('endpointName').disabled = true;
+  $('endpointName').value = p.name;
+  $('endpointUrl').value = p.url || '';
+  $('endpointModel').value = p.model || '';
+  $('endpointContext').value = num(p.max_tokens) || 128000;
+  $('endpointAgents').value = num(p.max_running_agents) || 0;
+  $('endpointToken').value = '';
+  $('endpointToken').placeholder = truthy(p.token_set) ? 'Saved (' + (p.token_hint || 'set') + ') — leave blank to keep' : 'Optional token';
+  $('endpointClearToken').checked = false;
+  $('endpointClearTokenWrap').classList.toggle('hidden', !truthy(p.token_set));
+  $('endpointTokenHint').textContent = truthy(p.token_set)
+    ? 'A token is saved. Type a new one to replace it, leave blank to keep it, or tick “Clear saved token”.'
+    : 'No token is saved for this endpoint.';
+  $('btnEndpointSave').textContent = 'Update endpoint';
+  $('btnEndpointSaveUse').textContent = 'Update & use';
+}
+async function refreshEndpoints(resetEditor) {
   const nodeId = state.dialogNode;
   if (!nodeId) return;
   let data = null;
@@ -2107,35 +2231,57 @@ async function refreshEndpoints(fill) {
     return;
   }
   if (state.dialogNode !== nodeId) return;
+  state.endpointData = data || { active: '', endpoints: [] };
   const eps = arr(data && data.endpoints);
-  const rows = eps.map((p) =>
-    '<div class="endpoint-row">' +
-      (truthy(p.active)
-        ? '<span class="chip done">active</span>'
-        : '<button class="btn btn-small" data-ep-act="use" data-ep-name="' + esc(p.name) + '">Use</button>') +
-      '<b>' + esc(p.name) + '</b>' +
-      '<span class="tree-sub">' + esc(p.url || '') + '</span>' +
-      (p.model ? '<span class="tree-sub">' + esc(p.model) + '</span>' : '') +
-      (truthy(p.token_set) ? '<span class="tree-sub">token ' + esc(p.token_hint || 'set') + '</span>' : '') +
-      '<button class="btn btn-small btn-danger" data-ep-act="delete" data-ep-name="' + esc(p.name) + '">Delete</button>' +
-    '</div>').join('');
-  setHtml($('endpointList'), eps.length ? rows : '<div class="form-hint">No endpoints configured yet. Add one below — workspaces wait for an endpoint.</div>');
+  const active = String((data && data.active) || '');
+  const activeEp = eps.find((p) => String(p.name) === active);
+  setHtml($('endpointActiveSummary'), activeEp
+    ? '<span class="chip done">active</span><b>' + esc(activeEp.name) + '</b>' +
+      '<span class="tree-sub">' + esc(activeEp.url || '') + (activeEp.model ? ' · ' + esc(activeEp.model) : '') +
+      ' · ' + fmtNum(activeEp.max_tokens) + ' tokens' +
+      (truthy(activeEp.token_set) ? ' · token ' + esc(activeEp.token_hint || 'set') : '') + '</span>'
+    : '<span class="chip">none</span><span class="form-hint">' + (eps.length
+      ? 'Select Use on an endpoint below; new sessions wait until one is active.'
+      : 'Add an endpoint below so sessions can run.') + '</span>');
+  const rows = eps.map((p) => {
+    const isActive = truthy(p.active);
+    return '<div class="endpoint-card' + (isActive ? ' active' : '') + '">' +
+      '<div class="endpoint-card-head">' +
+        '<b class="endpoint-name">' + esc(p.name) + '</b>' +
+        (isActive ? '<span class="chip done">active</span>' : '<button type="button" class="btn btn-small btn-primary" data-ep-act="use" data-ep-name="' + esc(p.name) + '">Use</button>') +
+      '</div>' +
+      '<div class="endpoint-meta">' +
+        '<span class="endpoint-url">' + esc(p.url || '') + '</span>' +
+        (p.model ? '<span>model ' + esc(p.model) + '</span>' : '<span>model not set</span>') +
+        '<span>' + fmtNum(p.max_tokens) + ' tokens</span>' +
+        '<span>' + (num(p.max_running_agents) ? num(p.max_running_agents) + ' agents' : 'default agents') + '</span>' +
+        (truthy(p.token_set) ? '<span>token ' + esc(p.token_hint || 'set') + '</span>' : '<span>no token</span>') +
+      '</div>' +
+      '<div class="endpoint-card-actions">' +
+        '<button type="button" class="btn btn-small btn-ghost" data-ep-act="edit" data-ep-name="' + esc(p.name) + '">Edit</button>' +
+        '<button type="button" class="btn btn-small btn-danger" data-ep-act="delete" data-ep-name="' + esc(p.name) + '">Delete</button>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+  setHtml($('endpointList'), eps.length ? rows : '<div class="form-hint">No endpoints configured yet.</div>');
+  if (resetEditor) resetEndpointEditor();
 }
-
 async function endpointAction(btn) {
   const nodeId = state.dialogNode;
   if (!nodeId) return;
   const name = btn.dataset.epName;
   const act = btn.dataset.epAct;
+  if (act === 'edit') { editEndpoint(name); return; }
   btn.disabled = true;
   try {
     if (act === 'use') {
       await api(nodeId).put('/api/endpoints/active', { name });
-      toast('The endpoint is now active.', 'success');
+      toast('“' + name + '” is now the active endpoint.', 'success');
     } else if (act === 'delete') {
       if (!window.confirm('Delete the endpoint "' + name + '"? Its config file is removed.')) { btn.disabled = false; return; }
       await api(nodeId).del('/api/endpoints/' + enc(name));
-      toast('The endpoint was removed.', 'success');
+      if (state.endpointEdit === String(name)) resetEndpointEditor();
+      toast('Endpoint removed.', 'success');
     }
     await refreshEndpoints(false);
   } catch (e) {
@@ -2143,27 +2289,33 @@ async function endpointAction(btn) {
     toast('That did not work: ' + e.message, 'error');
   }
 }
-
-async function saveEndpoint() {
+async function saveEndpoint(activate) {
   const nodeId = state.dialogNode;
   if (!nodeId) return;
   const name = $('endpointName').value.trim();
   const url = $('endpointUrl').value.trim();
   if (!name || !url) { toast('An endpoint needs a name and a URL.', 'warn'); return; }
+  const editing = state.endpointEdit;
   const body = {
     name, url,
     model: $('endpointModel').value.trim(),
     max_tokens: Number($('endpointContext').value) || 128000,
-    max_running_agents: Number($('endpointAgents').value) || 0,
+    max_running_agents: Math.max(0, Number($('endpointAgents').value) || 0),
   };
   const token = $('endpointToken').value.trim();
   if (token) body.token = token;
+  if ($('endpointClearToken').checked) body.clear_token = 'yes';
+  $('btnEndpointSave').disabled = true;
+  $('btnEndpointSaveUse').disabled = true;
   try {
     await api(nodeId).post('/api/endpoints', body);
-    $('endpointToken').value = '';
-    toast('Endpoint saved.', 'success');
+    if (activate) await api(nodeId).put('/api/endpoints/active', { name });
+    toast(activate ? 'Endpoint saved and active.' : (editing ? 'Endpoint updated.' : 'Endpoint added.'), 'success');
     await refreshEndpoints(false);
+    resetEndpointEditor();
   } catch (e) {
+    $('btnEndpointSave').disabled = false;
+    $('btnEndpointSaveUse').disabled = false;
     toast('Could not save the endpoint: ' + e.message, 'error');
   }
 }
@@ -2258,6 +2410,14 @@ async function saveSettings() {
 }
 
 /* ── events ── */
+function syncSidebarButton() {
+  const sb = $('sidebar');
+  const btn = $('btnMobileMenu');
+  if (!btn) return;
+  const closed = window.innerWidth <= 900 ? !sb.classList.contains('open') : sb.classList.contains('collapsed');
+  btn.title = closed ? 'Open the sidebar' : 'Collapse the sidebar';
+  btn.setAttribute('aria-expanded', String(!closed));
+}
 function toggleSidebar() {
   const sb = $('sidebar');
   if (window.innerWidth <= 900) {
@@ -2267,6 +2427,7 @@ function toggleSidebar() {
     sb.classList.toggle('collapsed');
     store('sidebar', sb.classList.contains('collapsed') ? 'collapsed' : null);
   }
+  syncSidebarButton();
 }
 
 function onTreeClick(e) {
@@ -2310,6 +2471,7 @@ function onTreeClick(e) {
   if (window.innerWidth <= 900 && (act === 'select-ws' || act === 'select-session')) {
     $('sidebar').classList.remove('open');
     $('sidebarOverlay').classList.add('hidden');
+    syncSidebarButton();
   }
 }
 
@@ -2339,6 +2501,7 @@ function bindEvents() {
   $('btnToggleSidebar').addEventListener('click', toggleSidebar);
   $('btnMobileMenu').addEventListener('click', toggleSidebar);
   $('sidebarOverlay').addEventListener('click', toggleSidebar);
+  window.addEventListener('resize', syncSidebarButton);
 
   $('tabbar').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
   $('btnGlobalTasks').addEventListener('click', () => {
@@ -2350,13 +2513,23 @@ function bindEvents() {
   $('btnSettings').addEventListener('click', openSettings);
   $('settingsNode').addEventListener('change', (e) => loadSettings(e.target.value));
   $('btnSaveSettings').addEventListener('click', saveSettings);
-  $('btnEndpointSave').addEventListener('click', saveEndpoint);
+  $('btnEndpointSave').addEventListener('click', () => saveEndpoint(false));
+  $('btnEndpointSaveUse').addEventListener('click', () => saveEndpoint(true));
+  $('btnEndpointReset').addEventListener('click', resetEndpointEditor);
   $('endpointList').addEventListener('click', (e) => { const b = e.target.closest('[data-ep-act]'); if (b) endpointAction(b); });
   $('btnShareWorkspace').addEventListener('click', openShareDialog);
   $('btnShareSave').addEventListener('click', shareSave);
   $('btnShareRegenerate').addEventListener('click', shareRegenerate);
   $('btnShareAddAccount').addEventListener('click', shareAddAccount);
-  $('shareAccounts').addEventListener('click', (e) => { const b = e.target.closest('[data-share-del]'); if (b) shareDeleteAccount(b.dataset.shareDel); });
+  $('btnShareCopyLink').addEventListener('click', copyShareLink);
+  $('shareUser').addEventListener('input', shareAccountButtonLabel);
+  $('sharePass').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); shareAddAccount(); } });
+  $('shareAccounts').addEventListener('click', (e) => {
+    const ed = e.target.closest('[data-share-edit]');
+    if (ed) { sharePickAccount(ed.dataset.shareEdit); return; }
+    const del = e.target.closest('[data-share-del]');
+    if (del) shareDeleteAccount(del.dataset.shareDel);
+  });
 
   $('modeToggle').addEventListener('click', (e) => { const b = e.target.closest('button[data-mode]'); if (b) setMode(b.dataset.mode); });
   $('reasoningEffort').addEventListener('change', (e) => setEffort(e.target.value));
@@ -2425,6 +2598,7 @@ function restoreState() {
   if (store('sidebar') === 'collapsed' && window.innerWidth > 900) $('sidebar').classList.add('collapsed');
   const tab = store('tab');
   if (tab && ['chat', 'tasks', 'architecture'].includes(tab)) state.tab = tab;
+  syncSidebarButton();
 }
 
 async function restoreSelection() {
