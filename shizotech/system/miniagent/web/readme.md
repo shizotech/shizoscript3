@@ -112,6 +112,10 @@ endpoint is a model config file in `Configs/miniagent/modelconfigs/<name>.json`;
 is used by every new session. With `--node --web` the console setup is skipped — the node starts
 without an endpoint, sessions are refused with "No model endpoint configured" and Settings opens
 automatically so one can be added and activated. Tokens are write-only in the API.
+The selected endpoint is persisted in `Configs/miniagent/active_endpoint.json`; restarting the
+node without `--config` loads it. A selected name whose endpoint file is gone is ignored and
+the default endpoint is used (Settings opens if no endpoint exists). The startup log prints
+the config file that was actually loaded.
 
 The **Share** button in a workspace header opens `#shareDialog` (`share.shio`): enable the
 workspace invite link `/share/<token>/`, choose public or login-gated access, show/copy the link

@@ -81,6 +81,9 @@ check(r.status_code == 200 && r.json.ok && r.json.data.active == n1, "PUT /api/e
 check(std.string(node.worker_cfg_spec).find(n1 + ".json") >= 0, "activation updates node.worker_cfg_spec", std.string(node.worker_cfg_spec));
 check(!std.is_none(node.cfg) && node.cfg.url == "http://localhost:8001", "activation loads the node config", std.string(node.cfg.url));
 check(endpoint_active_read() == n1, "active marker file records the endpoint");
+endpoint_active_write(n1 + "_missing");
+check(endpoint_active_read() == "", "active marker with a missing endpoint file reads empty");
+endpoint_active_write(n1);
 
 // update without a token keeps the stored one
 r = table.dispatch("POST", "/api/endpoints", [name = n1, url = "http://localhost:8002"]);

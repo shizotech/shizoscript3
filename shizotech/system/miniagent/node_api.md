@@ -89,6 +89,11 @@ and their stream, tasks and goals per workspace, architecture, settings, and
 | GET / POST | `/api/workspaces/<id>/scheduled-prompts` | GET returns `{scheduled_prompts: [...]}`; POST `{prompt, due, session_id?, mode?, title?, reasoning_effort?}` stores a prompt due at epoch seconds `due` (`workspace_spec.md`, "Scheduled prompts") |
 | DELETE | `/api/workspaces/<id>/scheduled-prompts/<prompt_id>` | cancels a pending scheduled prompt |
 
+The active endpoint selection is persisted in `Configs/miniagent/active_endpoint.json`.
+A node started without `--config` loads that endpoint file for its workers; if the selected
+file is gone, the marker is ignored and the default endpoint is used (`GET /api/endpoints`
+then reports `active: ""`; Settings opens when no endpoint exists).
+
 Only over HTTP (the web interface and the `--webserver` / `--port` JSON API), not over `ai_api`:
 
 | Method | Path | Result |

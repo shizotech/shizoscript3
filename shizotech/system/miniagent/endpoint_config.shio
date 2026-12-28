@@ -35,8 +35,11 @@ endpoint_active_read() {
         return "";
     try {
         d = fileio.read_json(p, true);
-        if(std.is_json(d))
-            return node_api_get(d, "name");
+        if(std.is_json(d)) {
+            name = node_api_get(d, "name");
+            if(name && fileio.exists(model_config_user_file(MODEL_CONFIG_PACKAGE, name)))
+                return name;
+        }
     } catch(e) {}
     return "";
 }
@@ -229,10 +232,11 @@ endpoint_api_register(server, host, api_token = "") {
         path = model_config_user_file(MODEL_CONFIG_PACKAGE, name);
         if(!fileio.exists(path))
             return node_api_err("unknown endpoint", 404);
+        active = endpoint_active_read();
         try { fileio.remove(path); } catch(e) {
             return node_api_err("could not remove " + path, 409);
         }
-        if(endpoint_active_read() == name) {
+        if(active == name) {
             names = endpoint_names();
             if(names.size())
                 endpoint_activate(host, std.string(names[0]));

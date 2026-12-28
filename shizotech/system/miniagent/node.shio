@@ -287,26 +287,53 @@ worker_spec = std.argvoption("--worker-config");
 if(worker_spec)
     cfg_spec = worker_spec;
 
+explicit_cfg = cfg_spec ? true : false;
+
 if(std.argvoption("--receptionist-config"))
     std.warn("--receptionist-config is ignored: a node has no receptionist agent any more, --config is the model of its workers.");
+
+// #1111: without --config, the endpoint selected in the web UI is the worker
+// config on restart (Configs/miniagent/active_endpoint.json is persistent).
+active_name = "";
+
+if(!cfg_spec && !model_config_cli_has_endpoint_args("worker-")) {
+    active_name = endpoint_active_read();
+    if(active_name)
+        cfg_spec = model_config_user_file(MODEL_CONFIG_PACKAGE, active_name);
+}
+
+cfg_loaded = false;
+load_path = "";
 
 if(model_config_cli_has_endpoint_args("worker-")) {
     if(!model_config_cli_make(cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY, "worker-", false, false))
         return;
+    cfg_loaded = true;
 } else if(web_ui_mode) {
     // #1111: --node --web does not ask on the console; the setup is a menu in the
     // web UI. The node starts with an empty config and refuses sessions until an
     // endpoint is added and activated (endpoint_config.shio).
     load_parts = model_config_split_profile(ws_str(cfg_spec));
     load_path = model_config_resolve_existing(cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
-    loaded = false;
+    cfg_loaded = false;
     if(load_path) {
-        try { loaded = cfg.load_profile(std.string(load_path), load_parts.profile, false); } catch(e) { loaded = false; }
+        try { cfg_loaded = cfg.load_profile(std.string(load_path), load_parts.profile, false); } catch(e) { cfg_loaded = false; }
     }
-    if(!loaded)
+    if(!cfg_loaded)
         cfg = ModelConfig();
+    // A stale active marker falls back to default_model; make that choice explicit
+    // when the loaded file is a modelconfigs endpoint, so the UI shows it active.
+    if(cfg_loaded && !explicit_cfg && !active_name && load_path) {
+        ep_name = fileio.pure_name(std.string(load_path));
+        if(ep_name && fileio.exists(model_config_user_file(MODEL_CONFIG_PACKAGE, ep_name))) {
+            endpoint_active_write(ep_name);
+            active_name = ep_name;
+        }
+    }
 } else if(!model_config_cli_get(cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY, true, true, "Node", "config-")) {
     return;
+} else {
+    cfg_loaded = true;
 }
 
 save_spec = std.argvoption("--save-config");
@@ -317,7 +344,16 @@ if(!save_spec)
 if(save_spec)
     model_config_save_spec(cfg, save_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
 
-model_config_cli_print_loaded("Model config", cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
+if(web_ui_mode) {
+    if(cfg_loaded && load_path)
+        std.print("Model config : ", std.string(load_path), "  ", cfg.summary(), "\n");
+    else if(cfg_loaded)
+        model_config_cli_print_loaded("Model config", cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
+    else
+        std.print("Model config : none (configure an endpoint in the web UI: Settings)\n");
+} else {
+    model_config_cli_print_loaded("Model config", cfg, cfg_spec, MODEL_CONFIG_PACKAGE, MODEL_CONFIG_DEFAULT_KEY);
+}
 
 max_workers = node_get_int_option("--max-workers", "--workers", 1);
 

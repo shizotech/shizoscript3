@@ -106,6 +106,11 @@ endpoints** — `GET / POST /api/endpoints`, `PUT /api/endpoints/active`,
 `DELETE /api/endpoints/<name>` (tokens are write-only). With `--node --web` the
 console setup is skipped: the node starts without an endpoint, refuses sessions
 with "No model endpoint configured" and opens Settings so one can be added.
+The active endpoint chosen in Settings is persisted in
+`Configs/miniagent/active_endpoint.json` and loaded on the next node start when no
+`--config` was given. A marker whose endpoint file no longer exists is ignored: the
+default endpoint is used, or Settings opens when none exists. The startup line prints
+the file actually loaded.
 
 Useful CLI commands:
 
@@ -568,7 +573,7 @@ shz model_config_selftest.shio    config paths, cwd search, profiles, save/load,
                                   Configs/miniagent/modelconfigs user configs -> 28 checks
 shz endpoint_config_selftest.shio model endpoint files, public listing (tokens
                                   write-only), save, activation and node/workspace
-                                  cfg_spec update -> 28 checks
+                                  cfg_spec update, stale active markers -> 29 checks
 shz share_selftest.shio           workspace share settings, invite lookup, login
                                   gate / cookie sessions / throttling, account hashing,
                                   server-side scoping and filtered API -> 47 checks
