@@ -192,6 +192,11 @@ check(!std.is_none(login_get), "login GET route is registered");
 index_route = fh.find("GET", "index.html)");
 check(!std.is_none(index_route), "index route is registered");
 
+// the login page form and the dashboard share the page CSP; icons.css needs data: image masks
+html_resp = share_html(200, "<!doctype html>");
+csp = std.string(html_resp.headers["Content-Security-Policy"]);
+check(csp.contains("default-src 'self'") && csp.contains("img-src 'self' data:"), "share CSP allows the inline SVG data: icons", csp);
+
 // before login: API answers 401 with no workspace data
 req_api = [method = "GET", matches = [cfg.token, "/api/workspaces"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
 resp = api_route.handler(req_api, None);

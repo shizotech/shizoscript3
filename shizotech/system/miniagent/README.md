@@ -583,7 +583,7 @@ shz endpoint_config_selftest.shio model endpoint files, public listing (tokens
 shz share_selftest.shio           workspace share settings, invite lookup, login
                                    gate / cookie sessions / throttling, account hashing,
                                    regenerate mode preservation, server-side scoping
-                                   and filtered API -> 53 checks
+                                   and filtered API + shared icon CSP -> 54 checks
 shz prompt_schedule_selftest.shio PromptScheduler persistence, due firing, cancel,
                                   session reuse and overdue restart -> 29 checks
 shz router_selftest.shio        full stack: Router + protocol + role tools, stub nodes,

@@ -13,7 +13,7 @@ web/
 │   └── style.css
 ├── components/
 │   ├── nodeapi.js                  fetch helper: the {ok, data} envelope, the API token (X-Api-Token), NodeApi.at(<node id>)
-│   ├── icons.css                   the fa-* icon classes as inline SVG masks (no Font Awesome download)
+│   ├── icons.css                   the fa-* icon classes as inline SVG masks (no Font Awesome download; the shared invite page CSP allows their data: masks)
 │   ├── minimd.js                   small Markdown renderer + highlight.js stand-in for the chat
 │   ├── theme.css                   colours and base styles
 │   └── utils.js                    helpers of the legacy pages

@@ -373,7 +373,7 @@ share_response(code, payload, extra_headers = None) {
 share_html(code, text, extra_headers = None) {
     h = node_api_headers();
     h["Content-Type"] = "text/html; charset=utf-8";
-    h["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'";
+    h["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'";
     if(std.is_json(extra_headers)) {
         for(k, v : extra_headers)
             h[std.string(k)] = std.string(v);
