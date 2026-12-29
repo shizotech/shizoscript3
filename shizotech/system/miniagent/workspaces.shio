@@ -2127,7 +2127,12 @@ class SessionManager {
 
             // Drain stdout before checking running(): the child can exit after
             // writing its final delta and done line, while both remain buffered.
-            line = p.read_line("stdout", 100);
+            // Poll without waiting: a timed native read_line() holds the script
+            // lock for its whole timeout, and the pump tasks share that one
+            // script thread with every ShizoNet/HTTP handler of the node. With a
+            // few sessions running this starves the API until the remote page
+            // times out loading a session. The sleep below yields between polls.
+            line = p.read_line("stdout", 0);
 
             if(line.empty()) {
                 err = p.read_line("stderr", 0);
@@ -2279,6 +2284,11 @@ class SessionManager {
                 finish_terminal(s, status, s.report, s.error);
                 break;
             }
+
+            // Let the other tasks of the node (ShizoNet / HTTP handlers, the
+            // other pumps) run between two lines instead of holding the script
+            // thread for the whole backlog.
+            std.sleep(0);
         }
 
         pump_active[sid] = false;

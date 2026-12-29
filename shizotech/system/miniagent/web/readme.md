@@ -145,7 +145,11 @@ session asks a question or a node stopped answering). The former three layers
 (`ui.css`, `dashboard.css`, `industrial.css`) overrode each other and were replaced by it;
 `prefers-reduced-motion` switches the animations off. The sidebar toggle is always in the top bar
 (click it to reopen a collapsed sidebar); phone width (≤ 900 px) makes the sidebar an overlay
-behind that menu button.
+behind that menu button. At that width the composer keeps its controls on one row when they fit and
+wraps them when they do not: the "Reasoning" label text is hidden (the select keeps its aria-label),
+the buttons get tighter padding, and the Send button is pushed to the right edge and never clipped
+by the viewport. The app height follows `100dvh` where supported, so the composer stays above the
+mobile browser's address bar / toolbar.
 
 Testing the page without a model: a scripted OpenAI-compatible endpoint, two nodes with
 `--data-dir` (the one with `--web` started first, so it owns the ShizoNet port and sees the

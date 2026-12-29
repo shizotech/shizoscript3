@@ -109,6 +109,11 @@ scheduler immediately.
     Terminal session files loaded at startup are folded and persisted too. The session
    agent serializes and retries `chat.json` snapshots after each turn and at tool starts; a transient
    save failure is a `warning`, not a terminal `error`, so the live answer still streams.
+   The pump polls the session subprocess non-blocking (`read_line(..., 0)`) and yields (`std.sleep`)
+   between polls and after each line: a timed native `read_line()` holds the script lock for its
+   whole timeout, and the pump tasks share that one script thread with every ShizoNet/HTTP handler
+   of the node. With a few sessions running, that starved the node's API and a remote dashboard
+   session load timed out.
 10. A new prompt while the turn is running:
     - `SessionManager.send_prompt()` sends `{"type":"prompt",...}` only.
     - `workspace_agent.shio`'s protocol reader calls `agent.task_update(text)` when the agent is

@@ -64,7 +64,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 * { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.14) transparent; }
 
 /* ── layout ── */
-.app { display: flex; height: 100vh; width: 100vw; }
+.app { display: flex; height: 100vh; height: 100dvh; width: 100vw; }
 
 .sidebar {
   position: relative;
@@ -448,6 +448,11 @@ select { padding-right: 26px; }
   .chat-head { flex-wrap: wrap; }
   .settings-two { grid-template-columns: 1fr; }
   .composer-hint { display: none; }
+  .composer { padding: 8px 12px 10px; }
+  .composer-actions { flex-wrap: wrap; gap: 8px; }
+  .composer-effort span { display: none; }
+  .composer-actions .btn { padding-left: 10px; padding-right: 10px; }
+  .composer-actions .btn-primary { margin-left: auto; }
   .tree-actions { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
