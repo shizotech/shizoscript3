@@ -2,13 +2,14 @@
 //  share.shio — shareable workspaces of a miniagent node (#1110)
 //
 //  Every workspace can get an invite link `/share/<invite token>/`: a limited
-//  view of the dashboard that only shows that workspace and its chats (no
-//  workspace settings, no other workspace, no Tasks/Architecture tabs). The
+//  view of the dashboard that only shows that workspace's chats, tasks and
+//  architecture (no workspace settings, no other workspace). The
 //  sharing mode is "public" (anyone with the link) or "login" (accounts with
 //  username + password, hashed with PBKDF2 by the web server).
 //
 //  All data is filtered SERVER SIDE: the share API routes answer only the
-//  shared workspace's sessions, tasks and live feed; before login nothing but
+//  shared workspace's sessions, tasks/goals, architecture and live feed;
+//  before login nothing but
 //  the generic login page and assets is answered. Sessions are cookie tokens
 //  revoked after 14 days without a valid use; login has a small random delay,
 //  a submit rate limit and a temporary IP ban after 3 consecutive failures.
@@ -423,7 +424,7 @@ share_static_file(root, rel) {
     if(!rel || rel.find("..") >= 0 || rel.starts("/"))
         return None;
     allowed = false;
-    for(a : ["dashboard.js", "dashboard.css", "components/nodeapi.js", "components/minimd.js", "components/theme.css", "components/icons.css", "components/utils.js"]) {
+    for(a : ["dashboard.js", "dashboard.css", "components/nodeapi.js", "components/minimd.js", "components/theme.css", "components/icons.css", "components/utils.js", "architecture/index.html", "architecture/style.css", "architecture/graph.js"]) {
         if(rel == a)
             allowed = true;
     }
@@ -433,8 +434,11 @@ share_static_file(root, rel) {
     if(!fileio.exists(path))
         return None;
     text = fileio.read_string(path);
-    if(fileio.file_ext(rel).lowercase() == "css")
+    ext = fileio.file_ext(rel).lowercase();
+    if(ext == "css")
         return [body = text, type = "text/css; charset=utf-8"];
+    if(ext == "html")
+        return [body = text, type = "text/html; charset=utf-8"];
     return [body = text, type = "application/javascript; charset=utf-8"];
 }
 
@@ -556,6 +560,64 @@ share_api(host, api_router, node_token, cfg, req, writer, invite_token, workspac
             scheduled_prompts = w && w.prompts ? w.prompts.overview() : [],
         ]).body);
     }
+
+    // ── shared workspace extras: tasks/goals/scheduled prompts/architecture ──
+    // The Tasks and Architecture tabs talk to the same workspace API as the
+    // normal dashboard; every action is scoped to the shared workspace.
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "tasks" && method == "POST") {
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return share_response(400, node_api_err("Invalid request body").body);
+        return share_pass(api_router, req, node_token, "POST", "/api/workspaces/" + workspace_id + "/tasks", body);
+    }
+
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "goals" && method == "POST") {
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return share_response(400, node_api_err("Invalid request body").body);
+        return share_pass(api_router, req, node_token, "POST", "/api/workspaces/" + workspace_id + "/goals", body);
+    }
+
+    if(segs.size() == 7 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "goals" && (segs[6] == "run" || segs[6] == "status") && method == "POST") {
+        action = std.string(segs[6]);
+        body = node_api_body(req);
+        if(std.is_none(body))
+            return share_response(400, node_api_err("Invalid request body").body);
+        return share_pass(api_router, req, node_token, "POST", "/api/workspaces/" + workspace_id + "/goals/" + std.string(segs[5]) + "/" + action, body);
+    }
+
+    if(segs.size() == 6 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "goals" && method == "DELETE")
+        return share_pass(api_router, req, node_token, "DELETE", "/api/workspaces/" + workspace_id + "/goals/" + std.string(segs[5]));
+
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "scheduled-prompts") {
+        if(method == "GET")
+            return share_pass(api_router, req, node_token, "GET", "/api/workspaces/" + workspace_id + "/scheduled-prompts");
+        if(method == "POST") {
+            body = node_api_body(req);
+            if(std.is_none(body))
+                return share_response(400, node_api_err("Invalid request body").body);
+            return share_pass(api_router, req, node_token, "POST", "/api/workspaces/" + workspace_id + "/scheduled-prompts", body);
+        }
+    }
+
+    if(segs.size() == 6 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "scheduled-prompts" && method == "DELETE")
+        return share_pass(api_router, req, node_token, "DELETE", "/api/workspaces/" + workspace_id + "/scheduled-prompts/" + std.string(segs[5]));
+
+    if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "architecture" && method == "GET")
+        return share_pass(api_router, req, node_token, "GET", "/api/workspaces/" + workspace_id + "/architecture");
+
+    if(segs.size() == 6 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "architecture" && method == "POST") {
+        action = std.string(segs[5]);
+        if(action == "analyze" || action == "edits" || action == "discard" || action == "layout" || action == "plan" || action == "apply") {
+            body = node_api_body(req);
+            if(std.is_none(body))
+                return share_response(400, node_api_err("Invalid request body").body);
+            return share_pass(api_router, req, node_token, "POST", "/api/workspaces/" + workspace_id + "/architecture/" + action, body);
+        }
+    }
+
+    if(segs.size() == 7 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "architecture" && segs[5] == "edits" && method == "DELETE")
+        return share_pass(api_router, req, node_token, "DELETE", "/api/workspaces/" + workspace_id + "/architecture/edits/" + std.string(segs[6]));
 
     if(segs.size() == 5 && segs[2] == "workspaces" && segs[3] == workspace_id && segs[4] == "sessions") {
         if(method == "GET")

@@ -68,6 +68,14 @@ class StubHash {
     verify_password(p, stored) { return stored == "hash:" + p; }
 }
 
+class StubApiRouter {
+    calls = [];
+    dispatch(method, target, body = None, query = None, headers = None) {
+        calls.push_back([method = method, target = target, body = body]);
+        return [status_code = 200, body = std.string([ok = true, dispatched = target])];
+    }
+}
+
 class FakeHttp {
     routes = [];
     route(method, pattern, handler) { routes.push_back([method = method, pattern = pattern, handler = handler]); }
@@ -177,6 +185,61 @@ check(resp.body.contains("token_usage"), "filtered stats are present");
 req_scope = [method = "GET", matches = ["", "/api/scope"], query_params = []];
 resp = share_api(host, None, "", cfg, req_scope, None, cfg.token, wsid, "");
 check(resp.status_code == 200 && resp.body.contains("Shared workspace") && !resp.body.contains("Other secret"), "scope names only the shared workspace");
+
+// ── Tasks / Architecture in the shared dashboard: scoped API pass-throughs ──
+router = StubApiRouter();
+req_arch = [method = "GET", matches = [cfg.token, "/api/workspaces/" + wsid + "/architecture"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_arch, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 1 && router.calls[0].method == "GET" && router.calls[0].target == "/api/workspaces/" + wsid + "/architecture", "architecture GET passes through scoped to the shared workspace", resp.body);
+
+req_edit = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/architecture/edits"], body = "{\"op\":\"add_node\"}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_edit, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 2 && router.calls[1].method == "POST" && router.calls[1].target == "/api/workspaces/" + wsid + "/architecture/edits" && std.is_json(router.calls[1].body) && router.calls[1].body.op == "add_node", "architecture POST edits passes through with its body");
+
+req_del_edit = [method = "DELETE", matches = [cfg.token, "/api/workspaces/" + wsid + "/architecture/edits/e1"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_del_edit, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 3 && router.calls[2].method == "DELETE" && router.calls[2].target == "/api/workspaces/" + wsid + "/architecture/edits/e1", "architecture edit DELETE passes through");
+
+req_goal = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/goals"], body = "{\"title\":\"T\"}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_goal, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 4 && router.calls[3].target == "/api/workspaces/" + wsid + "/goals" && std.is_json(router.calls[3].body) && router.calls[3].body.title == "T", "goal create POST passes through with its body");
+
+req_run = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/goals/g1/run"], body = "{}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_run, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 5 && router.calls[4].target == "/api/workspaces/" + wsid + "/goals/g1/run", "goal run POST passes through");
+
+req_status = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/goals/g1/status"], body = "{\"status\":\"paused\"}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_status, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 6 && router.calls[5].target == "/api/workspaces/" + wsid + "/goals/g1/status" && router.calls[5].body.status == "paused", "goal status POST passes through with its body");
+
+req_del_goal = [method = "DELETE", matches = [cfg.token, "/api/workspaces/" + wsid + "/goals/g1"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_del_goal, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 7 && router.calls[6].method == "DELETE" && router.calls[6].target == "/api/workspaces/" + wsid + "/goals/g1", "goal DELETE passes through");
+
+req_sched = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/scheduled-prompts"], body = "{\"prompt\":\"later\",\"due\":100}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_sched, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 8 && router.calls[7].target == "/api/workspaces/" + wsid + "/scheduled-prompts" && router.calls[7].body.prompt == "later", "scheduled prompt POST passes through with its body");
+
+req_del_sched = [method = "DELETE", matches = [cfg.token, "/api/workspaces/" + wsid + "/scheduled-prompts/p1"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_del_sched, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 9 && router.calls[8].target == "/api/workspaces/" + wsid + "/scheduled-prompts/p1", "scheduled prompt DELETE passes through");
+
+req_task_post = [method = "POST", matches = [cfg.token, "/api/workspaces/" + wsid + "/tasks"], body = "{\"goal\":\"do it\"}", query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_task_post, None, cfg.token, wsid, "");
+check(resp.status_code == 200 && router.calls.size() == 10 && router.calls[9].target == "/api/workspaces/" + wsid + "/tasks" && router.calls[9].body.goal == "do it", "workspace task POST passes through with its body");
+
+req_other = [method = "GET", matches = [cfg.token, "/api/workspaces/other/architecture"], query_params = [], cookies = std.json(), headers = [], is_secure = false];
+resp = share_api(host, router, "", cfg, req_other, None, cfg.token, wsid, "");
+check(resp.status_code == 404 && router.calls.size() == 10, "another workspace's architecture route is not dispatched");
+
+// static assets of the Architecture tab iframe are served through the share prefix
+arch_html = share_static_file("web", "architecture/index.html");
+arch_js = share_static_file("web", "architecture/graph.js");
+arch_css = share_static_file("web", "architecture/style.css");
+check(std.is_json(arch_html) && arch_html.type.starts("text/html") && arch_html.body.contains("<svg"), "share serves architecture/index.html as HTML");
+check(std.is_json(arch_js) && arch_js.type.starts("application/javascript") && arch_js.body.contains("apiBase"), "share serves architecture/graph.js as JavaScript");
+check(std.is_json(arch_css) && arch_css.type.starts("text/css") && arch_css.body.contains(".stage"), "share serves architecture/style.css as CSS");
+check(std.is_none(share_static_file("web", "../share.shio")) && std.is_none(share_static_file("web", "architecture/missing.js")), "share static route rejects traversal and missing files");
 
 // ── registered route handlers: login gate, redirect, login cookie flow ─────
 fh = FakeHttp();

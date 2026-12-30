@@ -667,7 +667,6 @@ function showView(view) {
 }
 
 function showTab(tab) {
-  if (state.share && tab !== 'chat') tab = 'chat';
   state.tab = tab;
   store('tab', tab);
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));

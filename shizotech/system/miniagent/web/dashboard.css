@@ -489,9 +489,8 @@ select { padding-right: 26px; }
 .endpoint-editor input[type="number"] { width: 100%; }
 .endpoint-editor-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
-/* shared invite view (#1110): only chat of the single shared workspace */
+/* shared invite view (#1110): the shared workspace's chats, tasks and architecture; administration stays hidden */
 body.share-mode #btnSettings, body.share-mode #btnGlobalTasks, body.share-mode #btnShareWorkspace,
-body.share-mode .tabbar [data-tab="tasks"], body.share-mode .tabbar [data-tab="architecture"],
 body.share-mode [data-act="add-ws"], body.share-mode [data-act="add-sub"], body.share-mode [data-act="del-ws"] { display: none !important; }
 body.share-mode #sidebar .section-head { display: none; }
 

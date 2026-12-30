@@ -130,7 +130,9 @@ mode. The login page posts with the cookie enabled and redirects to `/share/<tok
 also redirects there once authenticated. The shared page
 is detected from `/share/<token>` in `location.pathname` (`components/nodeapi.js`): all API calls
 use the invite prefix, a `401` in login mode goes to the login page, and `body.share-mode` hides
-the workspace controls, Settings, other workspaces and the Tasks/Architecture tabs. The server
+the workspace controls, Settings and other workspaces; the Tasks and Architecture tabs stay available
+and use the same workspace API (goals, scheduled prompts, task stop, architecture graph) through
+the share prefix. The server
 filters every response, so other workspaces never leave the node. Scheduled prompts (#1114): the
 **Schedule** button in the composer opens `#scheduleDialog` (in N hours, or a date/time picker);
 scheduled prompts appear as Scheduled cards in the Tasks tab and can be cancelled; the backend

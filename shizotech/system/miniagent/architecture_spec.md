@@ -131,6 +131,9 @@ A job prompt never carries the whole model or the whole change set:
 | POST | `/api/workspaces/<id>/architecture/apply` | – |
 
 A refused action answers `409` with the reason (`{"ok": false, "error": "…"}`).
+Shared invite links (`/share/<token>/`, `share.shio`) proxy the same workspace routes for the
+shared workspace, so the Architecture tab works in the shared dashboard too; the static graph
+files are served under the invite prefix (`architecture/index.html`, `style.css`, `graph.js`).
 
 ## The page
 

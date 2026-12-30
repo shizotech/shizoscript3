@@ -207,17 +207,18 @@ server. Settings and sessions live in `<miniagent_home>/shares/<workspace_id>.js
   after 14 days without a valid use (sliding `last_used`); regenerating the invite revokes all
   sessions, deleting an account revokes its sessions.
 - **Server-side scoping**: the share API proxies only that workspace's routes (`/api/scope`,
-  `/api/workspaces`, workspace detail/sessions/tasks, `/api/tasks/overview`, `/api/live`,
-  `/api/stats`, `/api/settings`, `/api/logout`, session detail/prompt/mode/effort/stop/delete/events
-  and `/api/scope`), rewrites workspace identifiers, filters session/task/live rows, and serves
-  its own SSE stream with an owner check. Before a valid login in login mode only the generic
-  login page and assets answer; no workspace data leaks. Static assets are limited to the
-  dashboard files and components.
+  `/api/workspaces`, workspace detail/sessions/tasks/goals/scheduled-prompts/architecture,
+  `/api/tasks/overview`, `/api/live`, `/api/stats`, `/api/settings`, `/api/logout`, session
+  detail/prompt/mode/effort/stop/delete/events and `/api/scope`), rewrites workspace identifiers,
+  filters session/task/live rows, and serves its own SSE stream with an owner check. Before a
+  valid login in login mode only the generic login page and assets answer; no workspace data
+  leaks. Static assets are limited to the dashboard files and components plus the architecture
+  graph files (`architecture/index.html`, `style.css`, `graph.js`).
 - The owner's normal dashboard has a **Share** button (`#shareDialog`) to enable sharing, choose
   public or login access, show/copy the link, add/update or delete accounts, save, or regenerate
   the token. The shared dashboard detects `/share/<token>` from `location.pathname`, hides
-  workspace administration, other workspaces, Settings and the Tasks/Architecture tabs, and shows
-  only the shared workspace's chats with full interaction.
+  workspace administration, other workspaces and Settings, and shows the shared workspace's
+  Chats, Tasks and Architecture tabs with full interaction.
 
 ## Session agent protocol
 
