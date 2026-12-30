@@ -328,6 +328,18 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .composer-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 .composer-effort { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-secondary); }
 .composer-hint { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; max-height: 110px; overflow-y: auto; }
+.composer-attachments.hidden { display: none; }
+.composer-attachment { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: min(300px, 100%); padding: 4px 7px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.24); color: var(--text-secondary); font-size: 12px; }
+.composer-attachment .fa-paperclip { width: 12px; height: 12px; color: var(--amber); }
+.composer-attachment-name { min-width: 0; max-width: 190px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); }
+.composer-attachment-size { flex: 0 0 auto; color: var(--text-secondary); white-space: nowrap; }
+.composer-attachment-remove { flex: 0 0 auto; display: inline-grid; place-items: center; width: 17px; height: 17px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.composer-attachment-remove:hover { color: var(--bad); background: rgba(255, 255, 255, 0.07); }
+.composer-attachment-remove .fa-solid { width: 10px; height: 10px; }
+.composer-attach { cursor: pointer; }
+.composer-attach input[type="file"] { display: none !important; }
+.composer-attach.disabled { opacity: 0.45; cursor: default; pointer-events: none; }
 
 /* ── forms / buttons ── */
 input[type="text"], input[type="number"], input[type="password"], select, textarea {
@@ -450,7 +462,7 @@ select { padding-right: 26px; }
   .composer-hint { display: none; }
   .composer { padding: 8px 12px 10px; }
   .composer-actions { flex-wrap: wrap; gap: 8px; }
-  .composer-effort span { display: none; }
+  .composer-effort span, .composer-attach span { display: none; }
   .composer-actions .btn { padding-left: 10px; padding-right: 10px; }
   .composer-actions .btn-primary { margin-left: auto; }
   .tree-actions { opacity: 1; }

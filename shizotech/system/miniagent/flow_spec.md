@@ -115,11 +115,16 @@ scheduler immediately.
    of the node. With a few sessions running, that starved the node's API and a remote dashboard
    session load timed out.
 10. A new prompt while the turn is running:
-    - `SessionManager.send_prompt()` sends `{"type":"prompt",...}` only.
+    - `SessionManager.send_prompt()` sends `{"type":"prompt",...}` (with `attachments` metadata when files
+      were uploaded); before sending it saves raw base64 uploads under
+      `<workspace>/.megamind/tmp/uploads/<batch>/` and appends the attachment metadata block to the prompt.
     - `workspace_agent.shio`'s protocol reader calls `agent.task_update(text)` when the agent is
       running; it does not spawn a new task. If the agent is idle, the prompt is queued as the
       next turn. `task_update` ends the current generation and continues the same running task
-      with the injected prompt.
+      with the injected prompt. Image attachments are read from the workspace paths and injected
+      through `miniagent.inject_image(raw_image, image_type)`; several images in one prompt are
+      supported. Non-image attachments are described by workspace-relative path in the prompt
+      block for the agent's file tools.
     - `{"type":"interrupt"}` remains an explicit stop channel (no prompt attached).
 11. Terminal result:
     - the adaptive `finalize` tool is the single model endpoint:

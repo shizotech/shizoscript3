@@ -242,7 +242,11 @@ node_api_start(host, cfg, port, api_token = "", web_root = "", web_protect = Non
     port = std.int(port);
     web_root = std.string(web_root ?? "");
 
-    server = ApiRouter(webserver.http_server(port));
+    // Prompt attachments travel as base64 JSON; up to 24 MB decoded (32 MB
+    // base64) plus prompt/metadata fits in 48 MB.
+    http = webserver.http_server(port);
+    http.max_request_bytes = 48 * 1024 * 1024;
+    server = ApiRouter(http);
 
     if(web_root)
         server.static("/", web_root, web_protect);

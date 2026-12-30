@@ -23,7 +23,8 @@ be bound. `host` is a `Node`. `node_api_register(table, host, cfg, port, api_tok
 only registers the routes on a table (a node without a web server has one for `ai_api`).
 With `web_root` the folder is served at `/` and the API index moves to `GET /api` — that is
 how `--web` (`web_ui.shio`) serves the dashboard and the workspace API (`workspace_spec.md`)
-on top of this API.
+on top of this API. The HTTP server's `max_request_bytes` is raised to 48 MB so prompt attachments
+(base64 JSON) fit (#1150).
 
 ## Envelope
 
@@ -86,7 +87,7 @@ and their stream, tasks and goals per workspace, architecture, settings, and
 | GET / POST | `/api/endpoints` | the model endpoints of this node in `Configs/miniagent/modelconfigs/` (`endpoint_config.shio`): `GET` returns `{active, endpoints: [{name, url, model, max_tokens, max_running_agents, token_set, token_hint, active, path}]}`. `POST {name, url, model?, max_tokens?, max_running_agents?, token?, clear_token?}` creates or updates `<name>.json` and returns the same list; the first endpoint activates automatically and editing the active endpoint re-applies it; tokens are write-only |
 | PUT | `/api/endpoints/active` | `{name}` — activates that endpoint for every new session of this node (updates the node, registry, manager and workspace `cfg_spec`); an empty name clears the active endpoint |
 | DELETE | `/api/endpoints/<name>` | removes `<name>.json`; when it was active, activates the next endpoint or clears the marker |
-| GET / POST | `/api/workspaces/<id>/scheduled-prompts` | GET returns `{scheduled_prompts: [...]}`; POST `{prompt, due, session_id?, mode?, title?, reasoning_effort?}` stores a prompt due at epoch seconds `due` (`workspace_spec.md`, "Scheduled prompts") |
+| GET / POST | `/api/workspaces/<id>/scheduled-prompts` | GET returns `{scheduled_prompts: [...]}`; POST `{prompt, due, session_id?, mode?, title?, reasoning_effort?, attachments?}` stores a prompt due at epoch seconds `due` (`workspace_spec.md`, "Scheduled prompts") |
 | DELETE | `/api/workspaces/<id>/scheduled-prompts/<prompt_id>` | cancels a pending scheduled prompt |
 
 The active endpoint selection is persisted in `Configs/miniagent/active_endpoint.json`.

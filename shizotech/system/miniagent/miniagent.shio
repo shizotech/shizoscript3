@@ -202,6 +202,10 @@ class miniagent
 	internal_run = false;		// output of an internal compaction/handover run is not user-facing
 	compaction_requested = false;	// one warning per compaction episode, reset after its handover so compaction can repeat
 	_injected_internal = false;	// the injected prompt is an internal warning, not a user turn
+	_pending_images = [];		// images queued for the next task prompt, before it starts
+	_pending_prompt = "";		// an optional prompt that comes with those images
+	_injected_images = [];		// images injected while a generation runs
+	_injected_image_prompt = "";	// the prompt that comes with an injected image
 	
 	//The result of the task, usually set through finalize(), if the agent doesnt have/call finalize, its the returned text by the run itself.
 	task_result = None;
@@ -214,6 +218,10 @@ class miniagent
 	__init__(_model_config, system_role = "adaptive")
 	{
 		model_config = _model_config;
+		_pending_images = [];
+		_pending_prompt = "";
+		_injected_images = [];
+		_injected_image_prompt = "";
 	
 		//Load main system skills		
 		role = system_role;
@@ -468,6 +476,8 @@ class miniagent
 		compaction_requested = false;
 		_injected_prompt = None;
 		_injected_internal = false;
+		_injected_images = [];
+		_injected_image_prompt = "";
 
 		//First, check if chat history needs compaction
 		//The exact count is a request of its own with the whole prompt (max_tokens 1); a server without a prefix
@@ -490,12 +500,28 @@ class miniagent
 			}
 		}
 
+		// Images injected by the caller before task() belong to this first prompt.
+		pending_images = _pending_images;
+		_pending_images = [];
+		pending_prompt = _pending_prompt;
+		_pending_prompt = "";
+
+		if(pending_prompt) {
+			prompt = pending_prompt;
+			initial_prompt = prompt;
+		}
+
+		for(img : pending_images)
+			add_image_raw(img.raw_image, img.image_type);
+
 		running = true;
 		stopped = false;
 		internal_run = false;
 		compaction_requested = false;
 		_injected_prompt = None;
 		_injected_internal = false;
+		_injected_images = [];
+		_injected_image_prompt = "";
 
 		try
 		{
@@ -518,7 +544,7 @@ class miniagent
 					//A live injection interrupted this generation. The agent's
 					//own turn continues with the injected prompt; an internal
 					//warning must not replace the real task prompt.
-					prompt = _injected_prompt;
+					prompt = _injected_image_prompt ? _injected_image_prompt : _injected_prompt;
 					if(!_injected_internal)
 						initial_prompt = prompt;
 					internal_run = _injected_internal;
@@ -526,6 +552,14 @@ class miniagent
 						compaction_requested = false;
 					_injected_prompt = None;
 					_injected_internal = false;
+					_injected_image_prompt = "";
+
+					if(_injected_images && _injected_images.size()) {
+						for(img : _injected_images)
+							add_image_raw(img.raw_image, img.image_type);
+						_injected_images = [];
+					}
+
 					do_run = true;
 					continue;
 				}
@@ -564,10 +598,15 @@ class miniagent
 					continue;
 				}
 
-				if(_injected_image && !stopped) {
-					add_image_raw(_injected_image.raw_image, _injected_image.image_type);
-					prompt = _injected_image.prompt;
-					_injected_image = None;
+				if(_injected_images && _injected_images.size() && !stopped) {
+					for(img : _injected_images)
+						add_image_raw(img.raw_image, img.image_type);
+
+					if(_injected_image_prompt)
+						prompt = _injected_image_prompt;
+
+					_injected_images = [];
+					_injected_image_prompt = "";
 					do_run = true;
 					continue;
 				}
@@ -839,16 +878,60 @@ class miniagent
 		}
 	}
 	
-	//This is supposed to be used from within tool calls only, injects a visual user prompt
+	// Queue one image for the next prompt. While a generation runs this stops
+	// the current stream and continues with the image attached; before task()
+	// it is attached to the first prompt. Call it repeatedly for several images.
+	inject_image(raw_image, image_type = "png", prompt = "") {
+		return inject_images([[raw_image = raw_image, image_type = image_type]], prompt);
+	}
+
+	inject_images(images, prompt = "") {
+		queued = [];
+
+		if(std.is_list(images)) {
+			for(item : images) {
+				if(!std.is_json(item))
+					continue;
+
+				raw = item.raw_image;
+
+				if(std.is_none(raw))
+					continue;
+
+				queued.push_back([
+					raw_image = raw,
+					image_type = std.string(item.image_type ?? "png"),
+				]);
+			}
+		}
+
+		if(!queued.size())
+			return "";
+
+		if(running) {
+			for(item : queued)
+				_injected_images.push_back(item);
+
+			if(prompt)
+				_injected_image_prompt = prompt;
+
+			stop(false);
+
+			return "The user will provide you with the requested image(s).\nStop now and wait for the user to sent the image(s).";
+		}
+
+		for(item : queued)
+			_pending_images.push_back(item);
+
+		if(prompt)
+			_pending_prompt = prompt;
+
+		return "The image(s) will be attached to the next prompt.";
+	}
+
+	// Compatibility: the tools that inject a screenshot or an image tool result.
 	inject_visual_prompt(raw_image, image_type = "png", prompt = "Here is the requested image.") {
-		_injected_image = [
-			prompt = prompt,
-			raw_image = raw_image,
-			image_type = image_type,
-		];
-		
-		stop(false);
-		
+		inject_image(raw_image, image_type, prompt);
 		return "The user will provide you with the requested image.\nStop now and wait for the user to sent the image.";
 	}
 	
@@ -1123,7 +1206,6 @@ class miniagent
 		return this;
 	}
 	
-	_injected_image = None;
 	_injected_prompt = None;
 }
 

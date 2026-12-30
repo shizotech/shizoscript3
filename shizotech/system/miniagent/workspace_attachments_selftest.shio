@@ -1,0 +1,176 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  workspace_attachments_selftest.shio — prompt attachments (#1150)
+//
+//  Checks ws_save_attachments / ws_attachment_prompt and the SessionManager
+//  prompt protocol without a model or a child process (spawn / pump / send_json
+//  are stubbed, so the exact JSON lines it sends are recorded).
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "workspaces"
+
+passed = 0;
+failed = 0;
+
+check(cond, label) {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label);
+    }
+}
+
+class FakeProc {
+    alive = true;
+    running() { return alive; }
+    stop() { alive = false; }
+    terminate() { alive = false; }
+    kill() { alive = false; }
+}
+
+class RecordingManager : SessionManager {
+    sent = [];
+    spawn_ok = true;
+
+    spawn(sid) {
+        return spawn_ok;
+    }
+
+    pump(sid) {
+    }
+
+    send_json(sid, obj) {
+        sent.push_back([sid = sid, obj = obj]);
+        return true;
+    }
+}
+
+root = fileio.absolute_path(std.user_path() + "/miniagent/workspace_attachments_selftest_" + std.random_hash(8));
+
+if(fileio.exists(root))
+    fileio.remove(root);
+
+store = WorkspaceStore(root);
+ws = store.create("attachments-test", "", "");
+check(ws.ok && fileio.is_directory(ws.workspace.path), "create attachments test workspace");
+
+png_data = "png-bytes-" + std.string(std.millis());
+png_b64 = std.base64_encode(png_data);
+txt_data = "attachment text\nsecond line\n";
+txt_b64 = std.base64_encode(txt_data);
+
+check(ws_safe_filename("../../A B.PNG") == "a_b.png", "safe filename strips path and lowercases");
+check(ws_attachment_content_type("x.png", "") == "image/png", "content type inferred from image extension");
+check(ws_attachment_content_type("x.jpg", "application/octet-stream") == "image/jpeg", "octet-stream image gets image MIME from extension");
+check(ws_attachment_content_type("notes.txt", "text/plain") == "text/plain", "explicit content type is kept");
+check(ws_attachment_image_type("image/png") == "png" && ws_attachment_image_type("image/jpg") == "jpeg" && ws_attachment_image_type("image/svg+xml") == "svg+xml", "image type is the MIME subtype with jpg normalised to jpeg");
+
+saved = ws_save_attachments(ws.workspace.path, [
+    [name = "Photo 1.PNG", content_type = "image/png", data = png_b64],
+    [name = "notes.txt", content_type = "text/plain", data = txt_b64],
+    [name = "notes.txt", content_type = "text/plain", data = txt_b64],
+]);
+
+check(saved.ok && saved.attachments.size() == 3, "attachments are saved as metadata list");
+image_meta = saved.attachments[0];
+file_meta = saved.attachments[1];
+dup_meta = saved.attachments[2];
+check(image_meta.image && image_meta.image_type == "png" && image_meta.content_type == "image/png" && image_meta.size == png_data.length(), "image metadata carries kind, MIME, type and decoded size");
+check(!file_meta.image && file_meta.image_type == "" && file_meta.size == txt_data.size(), "file metadata carries decoded size and non-image kind");
+check(image_meta.path.starts(".megamind/tmp/uploads/") && image_meta.path.ends("/photo_1.png"), "image stored in a per-prompt workspace temp directory");
+check(file_meta.path.starts(".megamind/tmp/uploads/") && file_meta.path.ends("/notes.txt"), "file stored in a per-prompt workspace temp directory");
+check(dup_meta.path != file_meta.path && dup_meta.path.ends("/notes-1.txt"), "duplicate names get a unique safe file name");
+check(fileio.read_string(ws.workspace.path + "/" + image_meta.path) == png_data, "saved image bytes match the decoded upload");
+check(fileio.read_string(ws.workspace.path + "/" + file_meta.path) == txt_data, "saved file bytes match the decoded upload");
+
+effective = ws_attachment_prompt("look at the uploads", saved.attachments);
+check(effective.starts("look at the uploads\n\n<attachments>"), "attachment block is appended to the prompt text");
+check(effective.contains("- image \"Photo 1.PNG\" (image/png, " + std.string(png_data.length()) + " bytes): " + image_meta.path), "prompt metadata names the image path, MIME, size and kind");
+check(effective.contains("- file \"notes.txt\" (text/plain, " + std.string(txt_data.size()) + " bytes): " + file_meta.path), "prompt metadata names the file path, MIME, size and kind");
+empty_prompt = ws_attachment_prompt("", saved.attachments);
+check(empty_prompt.starts("<attachments>") && empty_prompt.ends("</attachments>"), "an attachment-only prompt becomes its metadata block");
+check(ws_attachment_prompt("plain", []) == "plain", "no attachments leaves the prompt unchanged");
+
+invalid_b64 = ws_save_attachments(ws.workspace.path, [[name = "bad.txt", content_type = "text/plain", data = "not base64!"]]);
+check(!invalid_b64.ok && invalid_b64.error.contains("not valid base64"), "invalid base64 is refused with a clear error");
+invalid_object = ws_save_attachments(ws.workspace.path, [42]);
+check(!invalid_object.ok && invalid_object.error.contains("must be an object"), "non-object attachment is refused");
+too_many = [];
+for(i = 0; i < WS_ATTACHMENT_MAX_FILES + 1; i++)
+    too_many.push_back([name = "f" + std.string(i) + ".txt", content_type = "text/plain", data = "YQ=="]);
+too_many_res = ws_save_attachments(ws.workspace.path, too_many);
+check(!too_many_res.ok && too_many_res.error.contains("At most"), "attachment count limit is enforced");
+
+// ── SessionManager prompt protocol with saved attachments ──
+cfg_path = ws.workspace.path + "/config.json";
+fileio.write_json(cfg_path, [url = "", token = "", name = "", max_tokens = 128000, max_running_agents = 0], true, true);
+manager = RecordingManager(store, cfg_path);
+manager.spawn_ok = true;
+
+raw_image_att = [name = "shot.png", content_type = "image/png", data = png_b64];
+raw_file_att = [name = "readme.txt", content_type = "text/plain", data = txt_b64];
+
+created = manager.create_session(ws.workspace.id, "", "normal", "", "adaptive", "medium", "web", [raw_image_att, raw_file_att]);
+check(created.ok && created.session.title == "shot.png", "attachment-only session title uses the first file name");
+check(created.ok && created.session.prompt.starts("<attachments>"), "session prompt is the attachment metadata block when text is empty");
+check(created.ok && created.session.attachments.size() == 2, "session view stores the attachment metadata");
+check(manager.sent.size() == 1, "creating with attachments sends one prompt protocol line");
+sent_obj = manager.sent[0].obj;
+check(sent_obj.type == "prompt" && sent_obj.text == created.session.prompt, "protocol prompt carries the effective text");
+check(std.is_list(sent_obj.attachments) && sent_obj.attachments.size() == 2 && sent_obj.attachments[0].image && sent_obj.attachments[0].image_type == "png" && sent_obj.attachments[0].path.starts(".megamind/tmp/uploads/"), "protocol prompt carries saved image metadata path and type");
+check(std.is_json(sent_obj.attachments[1]) && !sent_obj.attachments[1].image && sent_obj.attachments[1].path.ends("/readme.txt"), "protocol prompt carries saved file metadata path");
+check(fileio.exists(ws.workspace.path + "/" + sent_obj.attachments[0].path) && fileio.exists(ws.workspace.path + "/" + sent_obj.attachments[1].path), "worker-readable temp files exist on disk");
+sid = created.session.id;
+
+// active running prompt: sends immediately with the new prompt's attachments
+manager.procs[sid] = FakeProc();
+manager.sent = [];
+follow = manager.send_prompt(sid, "and this file", None, true, [[name = "extra.txt", content_type = "text/plain", data = txt_b64]]);
+check(follow.ok && follow.prompt.starts("and this file\n\n<attachments>") && follow.session.attachments.size() == 1, "send_prompt returns the effective prompt and new attachment metadata");
+check(manager.sent.size() == 1 && manager.sent[0].obj.text.starts("and this file\n\n<attachments>") && manager.sent[0].obj.attachments.size() == 1 && manager.sent[0].obj.attachments[0].path.ends("/extra.txt"), "a prompt to a running worker sends effective text plus attachments");
+check(fileio.exists(ws.workspace.path + "/" + manager.sent[0].obj.attachments[0].path), "follow-up attachment is saved in the workspace temp directory");
+check(manager.sessions[sid].events[manager.sessions[sid].events.size() - 2].type == "user" && manager.sessions[sid].events[manager.sessions[sid].events.size() - 2].attachments.size() == 1, "the user event records the prompt and its attachments");
+
+// persistence: attachments survive session.json reload
+manager.save_session(sid);
+saved_json = fileio.read_json(manager.session_dir(sid) + "/session.json", true);
+check(std.is_json(saved_json) && std.is_list(saved_json.attachments) && saved_json.attachments.size() == 1 && saved_json.attachments[0].path.ends("/extra.txt"), "session.json persists attachment metadata");
+loaded_manager = SessionManager(store, cfg_path);
+reloaded = loaded_manager.get_session(sid);
+check(std.is_json(reloaded) && std.is_list(reloaded.attachments) && reloaded.attachments.size() == 1 && reloaded.attachments[0].path.ends("/extra.txt"), "manager reload restores attachment metadata");
+
+// queued follow-up concatenates prompts and attachments; dispatch sends both at once
+manager.sessions[sid].status = "done";
+manager.procs = [];
+manager.sent = [];
+store.set_settings(1);
+first = manager.create_session(ws.workspace.id, "first active", "normal", "first task", "adaptive", "medium", "web");
+check(first.ok && first.session.status == "running", "first session is active");
+queued = manager.create_session(ws.workspace.id, "queued one", "normal", "queued task", "adaptive", "medium", "web", [[name = "queued-a.txt", content_type = "text/plain", data = txt_b64]]);
+check(queued.ok && queued.session.status == "queued", "second session is queued while the slot is full");
+manager.sent = [];
+follow_queued = manager.send_prompt(queued.session.id, "queued follow-up", None, true, [[name = "queued-b.txt", content_type = "text/plain", data = txt_b64]]);
+check(follow_queued.ok && follow_queued.session.status == "queued", "a follow-up to a queued session stays queued while the slot is full");
+queued_state = manager.sessions[queued.session.id];
+check(queued_state.prompt.starts("queued task\n\n<attachments>") && queued_state.prompt.contains("queued follow-up"), "queued follow-up appends the effective text");
+check(queued_state.attachments.size() == 2 && queued_state.attachments[0].path.ends("/queued-a.txt") && queued_state.attachments[1].path.ends("/queued-b.txt"), "queued follow-up concatenates attachment metadata");
+manager.sessions[first.session.id].status = "done";
+manager.dispatch_queue();
+check(manager.sent.size() == 1 && manager.sent[0].obj.text == queued_state.prompt && manager.sent[0].obj.attachments.size() == 2, "dispatch sends the combined prompt and all concatenated attachments");
+check(manager.sent[0].obj.attachments[0].path != manager.sent[0].obj.attachments[1].path, "each attachment keeps its own persisted temp path");
+
+store.set_settings(2);
+
+if(fileio.exists(root))
+    fileio.remove(root);
+
+std.print("workspace_attachments_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+
+std.print("PASSED");
+std.exitprocess(0);

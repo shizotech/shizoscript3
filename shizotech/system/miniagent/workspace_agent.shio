@@ -16,7 +16,7 @@
 //      {"type":"warning","message":"..."}
 //
 //  stdin: JSON lines
-//      {"type":"prompt","text":"...","reasoning_effort":"low|medium|high"}
+//      {"type":"prompt","text":"...","reasoning_effort":"low|medium|high","attachments":[{"path":"...","image":true,"image_type":"png"}]}
 //      {"type":"interrupt"}
 //      {"type":"mode","mode":"normal|goal"}
 //      {"type":"stop"}
@@ -205,13 +205,46 @@ save_chat_history() {
     return saved;
 }
 
-// ── one turn ──────────────────────────────────────────────────────────────
-run_turn(prompt, effort) {
-    status = "";
-    report = "";
-    attempts = 0;
+// Load the image files of one prompt as raw miniagent image entries. Other
+// attachment kinds are already described by their workspace path in the prompt.
+attachment_images(attachments) {
+	images = [];
 
-    for(1) {
+	if(!std.is_list(attachments))
+		return images;
+
+	for(att : attachments) {
+		if(!std.is_json(att) || !att.image)
+			continue;
+
+		path = std.string(att.path ?? "");
+
+		if(!path)
+			continue;
+
+		bytes = None;
+
+		try { bytes = fileio.read_file(path); } catch(e) { bytes = None; }
+
+		if(bytes)
+			images.push_back([raw_image = bytes, image_type = std.string(att.image_type ?? "png")]);
+	}
+
+	return images;
+}
+
+// ── one turn ──────────────────────────────────────────────────────────────
+run_turn(prompt, effort, attachments = None) {
+	status = "";
+	report = "";
+	attempts = 0;
+
+	images = attachment_images(attachments);
+
+	for(img : images)
+		agent.inject_image(img.raw_image, img.image_type);
+
+	for(1) {
         res = None;
 
         try {
@@ -325,28 +358,32 @@ read_protocol() {
         type = std.string(data.type ?? "");
 
         if(type == "prompt") {
-             text = std.string(data.text ?? "");
-             effort = std.string(data.reasoning_effort ?? reasoning_effort).lowercase();
+              text = std.string(data.text ?? "");
+              effort = std.string(data.reasoning_effort ?? reasoning_effort).lowercase();
+              attachments = std.is_list(data.attachments) ? data.attachments : [];
 
-             if(text.strip().empty()) {
-                 emit([type = "error", message = "Empty prompt"]);
-                 continue;
-             }
-             if(effort != "low" && effort != "medium" && effort != "high") {
-                 emit([type = "error", message = "reasoning_effort must be low, medium, or high"]);
-                 continue;
-             }
+              if(text.strip().empty()) {
+                  emit([type = "error", message = "Empty prompt"]);
+                  continue;
+              }
+              if(effort != "low" && effort != "medium" && effort != "high") {
+                  emit([type = "error", message = "reasoning_effort must be low, medium, or high"]);
+                  continue;
+              }
 
-             // A prompt while the agent is generating updates the running task;
-             // it does not spawn a new task. Otherwise it is the next queued turn.
-             if(agent && agent.running) {
-                 agent.set_reasoning_effort(effort);
-                 agent.task_update(text);
-             }
-             else {
-                 prompt_queue.push_back([text = text, reasoning_effort = effort]);
-             }
-         }
+              // A prompt while the agent is generating updates the running task;
+              // it does not spawn a new task. Otherwise it is the next queued turn.
+              if(agent && agent.running) {
+                  agent.set_reasoning_effort(effort);
+                  agent.task_update(text);
+                  images = attachment_images(attachments);
+                  for(img : images)
+                      agent.inject_image(img.raw_image, img.image_type);
+              }
+              else {
+                  prompt_queue.push_back([text = text, reasoning_effort = effort, attachments = attachments]);
+              }
+          }
         else if(type == "interrupt") {
             if(agent && agent.running)
                 agent.stop();
@@ -620,7 +657,7 @@ for(1) {
         p = prompt_queue[0];
         prompt_queue.erase(0);
 
-        run_turn(p.text, p.reasoning_effort);
+        run_turn(p.text, p.reasoning_effort, p.attachments);
 
         if(terminal)
             break;

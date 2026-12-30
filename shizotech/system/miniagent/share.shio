@@ -41,6 +41,12 @@ share_str(v, def = "") {
     return std.string(v);
 }
 
+share_body_attachments(body) {
+    if(std.is_json(body) && body.has("attachments") && std.is_list(body.attachments))
+        return body.attachments;
+    return None;
+}
+
 share_dir() {
     return miniagent_home() + "/shares";
 }
@@ -526,7 +532,7 @@ share_api(host, api_router, node_token, cfg, req, writer, invite_token, workspac
         prompt = node_api_get(body, "prompt");
         role = node_api_get(body, "role", "adaptive");
         effort = node_api_get(body, "reasoning_effort", "medium");
-        res = manager.create_session(workspace_id, title, mode, prompt, role, effort, "web");
+        res = manager.create_session(workspace_id, title, mode, prompt, role, effort, "web", share_body_attachments(body));
         if(!res.ok)
             return share_response(409, node_api_err(res.error, 409).body);
         return share_response(200, node_api_ok(res.session).body);
@@ -558,7 +564,7 @@ share_api(host, api_router, node_token, cfg, req, writer, invite_token, workspac
             body = node_api_body(req);
             if(std.is_none(body))
                 return share_response(400, node_api_err("Invalid request body").body);
-            res = manager.create_session(workspace_id, node_api_get(body, "title"), node_api_get(body, "mode", "normal"), node_api_get(body, "prompt"), node_api_get(body, "role", "adaptive"), node_api_get(body, "reasoning_effort", "medium"), "web");
+            res = manager.create_session(workspace_id, node_api_get(body, "title"), node_api_get(body, "mode", "normal"), node_api_get(body, "prompt"), node_api_get(body, "role", "adaptive"), node_api_get(body, "reasoning_effort", "medium"), "web", share_body_attachments(body));
             if(!res.ok)
                 return share_response(409, node_api_err(res.error, 409).body);
             return share_response(200, node_api_ok(res.session).body);

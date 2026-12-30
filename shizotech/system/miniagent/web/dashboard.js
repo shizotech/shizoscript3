@@ -53,6 +53,12 @@ const timeAgo = (t) => {
 };
 
 const clip = (s, n) => { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+const fmtBytes = (n) => {
+  n = num(n);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+};
 const oneLine = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
 
 function el(tag, cls, text) {
@@ -161,6 +167,7 @@ const state = {
   stream: null,
   streamSince: 0,
   pendingUser: null,
+  composerFiles: [],          // files picked for the next prompt: {file, name, type, size}
   composerMode: 'normal',
   composerEffort: 'medium',
   showDetails: true,
@@ -1353,7 +1360,8 @@ function streamEvent(name, raw) {
     setSessionStatus('running');
   } else if (name === 'user') {
     const text = String(data.text || '');
-    if (state.pendingUser && text === state.pendingUser) state.pendingUser = null;
+    const pending = state.pendingUser;
+    if (typeof pending === 'string' && pending && (text === pending || text.startsWith(pending))) state.pendingUser = null;
     else addUser(text);
   } else if (name === 'status') {
     const st = data.status;
@@ -1407,6 +1415,8 @@ function renderSessionHeader() {
   $('promptInput').disabled = !hasWs;
   $('btnSendPrompt').disabled = !hasWs;
   $('btnSchedulePrompt').disabled = !hasWs;
+  $('promptFiles').disabled = !hasWs;
+  $('btnAttachFiles').classList.toggle('disabled', !hasWs);
 
   if (!s) {
     setText($('sessionTitleEl'), hasWs ? 'New session' : 'No workspace selected');
@@ -1436,10 +1446,89 @@ function renderSessionHeader() {
   else setText($('composerHint'), 'Ctrl+Enter sends.');
 }
 
+/* ── composer attachments (#1150) ── */
+const MAX_COMPOSER_FILES = 24;
+const MAX_COMPOSER_BYTES = 24 * 1024 * 1024;
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const data = String(reader.result || '');
+      const comma = data.indexOf(',');
+      resolve(comma >= 0 ? data.slice(comma + 1) : data);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Could not read ' + (file && file.name ? file.name : 'file')));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderComposerFiles() {
+  const box = $('composerAttachments');
+  if (!box) return;
+  const files = state.composerFiles || [];
+  box.classList.toggle('hidden', !files.length);
+  box.innerHTML = '';
+  files.forEach((item, i) => {
+    const chip = el('span', 'composer-attachment');
+    const clipIcon = el('i', 'fa-solid fa-paperclip');
+    clipIcon.setAttribute('aria-hidden', 'true');
+    chip.appendChild(clipIcon);
+    const name = el('span', 'composer-attachment-name', item.name);
+    name.title = item.name;
+    chip.appendChild(name);
+    chip.appendChild(el('span', 'composer-attachment-size', fmtBytes(item.size)));
+    const rm = el('button', 'composer-attachment-remove');
+    rm.type = 'button';
+    rm.title = 'Remove ' + item.name;
+    rm.setAttribute('aria-label', 'Remove ' + item.name);
+    rm.dataset.fileIndex = String(i);
+    rm.innerHTML = icon('xmark');
+    chip.appendChild(rm);
+    box.appendChild(chip);
+  });
+}
+
+function addComposerFiles(files) {
+  const incoming = Array.from(files || []);
+  if (!incoming.length) return;
+  let used = (state.composerFiles || []).reduce((sum, item) => sum + num(item.size), 0);
+  for (const file of incoming) {
+    if (!file) continue;
+    if (state.composerFiles.length >= MAX_COMPOSER_FILES) {
+      toast('At most ' + MAX_COMPOSER_FILES + ' files can be attached to one prompt.', 'warn');
+      break;
+    }
+    if (used + num(file.size) > MAX_COMPOSER_BYTES) {
+      toast('Attachments are limited to 24 MB per prompt.', 'warn');
+      break;
+    }
+    used += num(file.size);
+    const name = file.name || ('file-' + (state.composerFiles.length + 1));
+    state.composerFiles.push({ file, name, type: file.type || 'application/octet-stream', size: num(file.size) });
+  }
+  renderComposerFiles();
+}
+
+function clearComposerFiles() {
+  state.composerFiles = [];
+  renderComposerFiles();
+  if ($('promptFiles')) $('promptFiles').value = '';
+}
+
+async function composerAttachments() {
+  const out = [];
+  for (const item of (state.composerFiles || []).slice()) {
+    out.push({ name: item.name, content_type: item.type, data: await fileToBase64(item.file) });
+  }
+  return out;
+}
+
 /* ── chat actions ── */
 async function sendPrompt() {
   const text = $('promptInput').value.trim();
-  if (!text || !state.sel.node || !state.sel.ws) return;
+  const files = (state.composerFiles || []).slice();
+  if ((!text && !files.length) || !state.sel.node || !state.sel.ws) return;
   const effort = $('reasoningEffort').value;
   const nodeId = state.sel.node;
   const wsId = state.sel.ws;
@@ -1447,11 +1536,13 @@ async function sendPrompt() {
   $('btnSendPrompt').disabled = true;
 
   try {
+    const attachments = files.length ? await composerAttachments() : undefined;
     if (!state.session) {
-      const made = await a.post('/api/workspaces/' + enc(wsId) + '/sessions', { mode: state.composerMode, prompt: text, reasoning_effort: effort });
+      const made = await a.post('/api/workspaces/' + enc(wsId) + '/sessions', { mode: state.composerMode, prompt: text, reasoning_effort: effort, attachments });
       const id = made && String(made.id || '');
       if (!id) throw new Error('The node did not return the new session.');
       $('promptInput').value = '';
+      clearComposerFiles();
       state.openWs.add(wsKey(nodeId, wsId));
       // the feed brings the session into the tree; show it now
       const d = nd(nodeId);
@@ -1461,11 +1552,15 @@ async function sendPrompt() {
     }
 
     const id = state.session.id;
-    state.pendingUser = text;
-    await a.post('/api/sessions/' + enc(id) + '/prompt', { prompt: text, reasoning_effort: effort });
+    // The worker receives the user text plus the attachment metadata block;
+    // match the effective prompt in the stream, too (#1150).
+    state.pendingUser = text || '<attachments>';
+    const res = await a.post('/api/sessions/' + enc(id) + '/prompt', { prompt: text, reasoning_effort: effort, attachments });
+    const effective = String((res && res.prompt) || (res && res.session && res.session.prompt) || text);
     $('promptInput').value = '';
+    clearComposerFiles();
     chat.stick = true;
-    addUser(text);
+    addUser(effective);
     scrollChat(true);
     setSessionStatus('running');
     if (!state.stream) openStream();
@@ -1496,12 +1591,13 @@ function updateScheduleAt() {
 
 function openScheduleDialog() {
   if (!state.sel.node || !state.sel.ws) return;
-  if (!$('promptInput').value.trim()) {
+  const hasFiles = (state.composerFiles || []).length > 0;
+  if (!$('promptInput').value.trim() && !hasFiles) {
     toast('Write a prompt first, then schedule it.', 'warn');
     $('promptInput').focus();
     return;
   }
-  setText($('scheduleSummary'), 'The prompt is sent later ' + (state.session ? 'into the open session.' : 'as a new session.'));
+  setText($('scheduleSummary'), 'The prompt' + (hasFiles ? ' and its ' + state.composerFiles.length + ' attachment(s)' : '') + ' is sent later ' + (state.session ? 'into the open session.' : 'as a new session.'));
   $('scheduleAt').value = '';
   updateScheduleAt();
   openDialog('scheduleDialog');
@@ -1510,7 +1606,8 @@ function openScheduleDialog() {
 async function submitSchedule(e) {
   e.preventDefault();
   const text = $('promptInput').value.trim();
-  if (!text || !state.sel.node || !state.sel.ws) { toast('Nothing to schedule.', 'warn'); return; }
+  const files = (state.composerFiles || []).slice();
+  if ((!text && !files.length) || !state.sel.node || !state.sel.ws) { toast('Nothing to schedule.', 'warn'); return; }
   const due = scheduleDueAt();
   if (!due) { toast('Pick a time for the prompt.', 'warn'); return; }
   if (due <= Math.floor(Date.now() / 1000)) { toast('That time is already past.', 'warn'); return; }
@@ -1518,14 +1615,17 @@ async function submitSchedule(e) {
   const wsId = state.sel.ws;
   const effort = $('reasoningEffort').value;
   try {
+    const attachments = files.length ? await composerAttachments() : undefined;
     await api(nodeId).post('/api/workspaces/' + enc(wsId) + '/scheduled-prompts', {
       prompt: text,
       due,
       session_id: state.session ? state.session.id : '',
       mode: state.composerMode,
       reasoning_effort: effort,
+      attachments,
     });
     $('promptInput').value = '';
+    clearComposerFiles();
     closeDialog('scheduleDialog');
     toast('The prompt is scheduled for ' + new Date(due * 1000).toLocaleString() + '.', 'success');
     if (state.view === 'workspace' && state.tab === 'tasks') loadTasks();
@@ -2536,6 +2636,20 @@ function bindEvents() {
   $('btnStopSession').addEventListener('click', stopSession);
   $('btnSendPrompt').addEventListener('click', sendPrompt);
   $('btnSchedulePrompt').addEventListener('click', openScheduleDialog);
+  $('promptFiles').addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    addComposerFiles(files);
+  });
+  $('composerAttachments').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-file-index]');
+    if (!btn) return;
+    const i = Number(btn.dataset.fileIndex);
+    if (Number.isFinite(i)) {
+      state.composerFiles.splice(i, 1);
+      renderComposerFiles();
+    }
+  });
   $('scheduleForm').addEventListener('submit', submitSchedule);
   $('scheduleWhen').addEventListener('change', updateScheduleAt);
   $('promptInput').addEventListener('keydown', (e) => {
@@ -2650,6 +2764,7 @@ async function init() {
   showView('welcome');
   renderChatEmpty();
   renderSessionHeader();
+  renderComposerFiles();
   renderStats();
 
   await loadNodes();

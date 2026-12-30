@@ -48,17 +48,17 @@ class StubManager {
         return None;
     }
 
-    send_prompt(sid, prompt, reasoning_effort = None) {
+    send_prompt(sid, prompt, reasoning_effort = None, interactive = true, attachments = None, attachments_prepared = false) {
         if(fail_send)
             return [ok = false, error = "send failed"];
-        sent.push_back([sid = sid, prompt = prompt, effort = reasoning_effort]);
+        sent.push_back([sid = sid, prompt = prompt, effort = reasoning_effort, attachments = attachments, prepared = attachments_prepared]);
         return [ok = true, session = [id = sid, status = "running"]];
     }
 
-    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "") {
+    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "", attachments = None, attachments_prepared = false) {
         if(fail_create)
             return [ok = false, error = "create failed"];
-        created.push_back([workspace_id = workspace_id, title = title, mode = mode, prompt = prompt, role = role, effort = reasoning_effort, origin = origin]);
+        created.push_back([workspace_id = workspace_id, title = title, mode = mode, prompt = prompt, role = role, effort = reasoning_effort, origin = origin, attachments = attachments, prepared = attachments_prepared]);
         return [ok = true, session = [id = "spawned-" + std.string(created.size()), title = title]];
     }
 }
@@ -148,6 +148,27 @@ failed_rec = find_prompt(ps, rec6.id);
 check(failed_rec.status == "failed" && failed_rec.error == "create failed", "a failed start marks the prompt failed with its error");
 check(ps.tick() == 0, "a failed prompt is not attempted again");
 manager.fail_create = false;
+
+// scheduled prompts can carry already-saved attachment metadata (saved at schedule time)
+scheduled_attachments = [
+    [id = "att-1", name = "shot.png", filename = "shot.png", content_type = "image/png", size = 9, image = json.bool(true), image_type = "png", path = ".megamind/tmp/uploads/sp1/shot.png"],
+];
+rec_att_new = ps.add("", TEST_NOW + 10, "", "normal", "Shot", "medium", scheduled_attachments);
+check(!std.is_none(rec_att_new) && rec_att_new.prompt == "" && rec_att_new.attachments.size() == 1 && rec_att_new.attachments[0].path.ends("/shot.png"), "an attachment-only prompt can be scheduled");
+TEST_NOW = TEST_NOW + 10;
+check(ps.tick() == 1, "the attachment-only prompt fires when due");
+last_created = manager.created[manager.created.size() - 1];
+check(last_created.prompt == "" && last_created.attachments.size() == 1 && last_created.prepared, "a new scheduled session receives prepared attachment metadata");
+
+rec_att_send = ps.add("follow the attachment", TEST_NOW + 10, "s1", "normal", "Att", "medium", scheduled_attachments);
+check(!std.is_none(rec_att_send) && rec_att_send.attachments.size() == 1, "a prompt with attachments can be scheduled into an existing session");
+TEST_NOW = TEST_NOW + 10;
+ps.tick();
+last_sent = manager.sent[manager.sent.size() - 1];
+check(last_sent.sid == "s1" && last_sent.prompt == "follow the attachment" && last_sent.attachments.size() == 1 && last_sent.prepared, "an existing session receives scheduled attachments prepared");
+reload_att = PromptScheduler(ws, manager, test_root, false);
+restored_att = find_prompt(reload_att, rec_att_send.id);
+check(!std.is_none(restored_att) && restored_att.attachments.size() == 1 && restored_att.attachments[0].path.ends("/shot.png"), "scheduled attachment metadata survives a reload");
 
 data = fileio.read_json(test_root + "/scheduled_prompts.json", true);
 check(std.is_list(data) && data.size() >= 6, "the prompt list file holds every record");

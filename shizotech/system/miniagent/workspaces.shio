@@ -46,6 +46,220 @@ ws_str(v, def = "") {
     return std.string(v);
 }
 
+// Uploaded prompt attachments (#1150). The web interface sends files as JSON
+// ([{name, content_type, data: base64}]), because the same request travels
+// through HTTP, NodeApi and the JSON-only ShizoNet API router. Attachments are
+// decoded into one temp directory per prompt inside the workspace and sent to
+// the worker as metadata: images by path (the worker injects their bytes via
+// miniagent.inject_image), other files as workspace paths in the prompt text.
+WS_ATTACHMENT_MAX_FILES = 24;
+WS_ATTACHMENT_MAX_BYTES = 24 * 1024 * 1024;
+
+ws_body_attachments(body) {
+    if(std.is_json(body) && body.has("attachments") && std.is_list(body.attachments))
+        return body.attachments;
+    return None;
+}
+
+ws_copy_attachments(list) {
+    out = [];
+    if(std.is_list(list)) {
+        for(item : list)
+            out.push_back(std.is_json(item) ? item.copy() : item);
+    }
+    return out;
+}
+
+ws_concat_attachments(a, b) {
+    out = ws_copy_attachments(a);
+    if(std.is_list(b)) {
+        for(item : b)
+            out.push_back(std.is_json(item) ? item.copy() : item);
+    }
+    return out;
+}
+
+ws_image_content_type_for_ext(ext) {
+    ext = ws_str(ext).lowercase();
+    if(ext == "png") return "image/png";
+    if(ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if(ext == "gif") return "image/gif";
+    if(ext == "webp") return "image/webp";
+    if(ext == "bmp") return "image/bmp";
+    if(ext == "svg") return "image/svg+xml";
+    return "";
+}
+
+ws_attachment_content_type(name, given) {
+    ct = ws_str(given).strip().lowercase();
+    ext_ct = ws_image_content_type_for_ext(fileio.file_ext(name));
+    if(!ct)
+        ct = ext_ct ? ext_ct : "application/octet-stream";
+    else if(!ct.starts("image/") && ext_ct)
+        ct = ext_ct;
+    return ct;
+}
+
+ws_attachment_image_type(content_type) {
+    sub = ws_str(content_type).starts("image/") ? ws_str(content_type).substr(6) : "";
+    pos = sub.find(";");
+    if(pos >= 0)
+        sub = sub.substr(0, pos).strip();
+    if(sub == "jpg")
+        sub = "jpeg";
+    if(!sub)
+        sub = "png";
+    return sub;
+}
+
+// Last path segment only, lower case, only [a-z0-9._-], no leading dots;
+// never empty, never escapes into a parent directory.
+ws_safe_filename(name) {
+    n = ws_str(name).strip().replace("\\", "/");
+    parts = n.split("/");
+    n = parts.size() ? parts[parts.size() - 1] : "";
+    allowed = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+    out = "";
+    for(c : n) {
+        low = c.lowercase();
+        if(low.length() == 1 && allowed.contains(low) && low != "/" && low != "\\")
+            out = out + low;
+        else
+            out = out + "_";
+    }
+    for(out.starts("."))
+        out = out.substr(1);
+    if(!out)
+        out = "file";
+    if(out.length() > 100)
+        out = out.substr(0, 100);
+    return out;
+}
+
+ws_unique_filename(dir, filename) {
+    ext = fileio.file_ext(filename);
+    stem = ext ? filename.substr(0, filename.length() - ext.length() - 1) : filename;
+    candidate = filename;
+    n = 1;
+    for(fileio.exists(dir + "/" + candidate)) {
+        candidate = stem + "-" + std.string(n) + (ext ? "." + ext : "");
+        n++;
+    }
+    return candidate;
+}
+
+ws_save_attachments(workspace_path, raw_list) {
+    if(std.is_none(raw_list) || !std.is_list(raw_list) || !raw_list.size())
+        return [ok = true, attachments = []];
+
+    if(raw_list.size() > WS_ATTACHMENT_MAX_FILES)
+        return [ok = false, error = "At most " + std.string(WS_ATTACHMENT_MAX_FILES) + " files can be attached to one prompt"];
+
+    path = ws_str(workspace_path).strip();
+
+    if(!path)
+        return [ok = false, error = "attachment workspace is unknown"];
+
+    batch = std.random_hash(8);
+    dir_rel = ".megamind/tmp/uploads/" + batch;
+    dir_abs = path + "/" + dir_rel;
+
+    if(!fileio.mkdir(dir_abs))
+        return [ok = false, error = "Cannot create attachment directory: " + dir_rel];
+
+    saved = [];
+    total = 0;
+
+    for(i = 0; i < raw_list.size(); i++) {
+        raw = raw_list[i];
+
+        if(!std.is_json(raw))
+            return [ok = false, error = "Each attachment must be an object"];
+
+        name = ws_str(raw.name ?? raw.filename).strip();
+        if(!name)
+            name = "file-" + std.string(i + 1);
+        content_type = ws_attachment_content_type(name, raw.content_type ?? raw.type ?? raw.mime);
+        data = raw.data ?? raw.content ?? "";
+
+        if(std.is_none(data))
+            return [ok = false, error = "Attachment '" + name + "' has no data"];
+
+        bytes = None;
+        try {
+            bytes = std.base64_decode(std.string(data));
+        } catch(e) {
+            bytes = None;
+        }
+
+        if(std.is_none(bytes))
+            return [ok = false, error = "Attachment '" + name + "' is not valid base64 data"];
+
+        size = bytes.size();
+        total = total + size;
+
+        if(total > WS_ATTACHMENT_MAX_BYTES)
+            return [ok = false, error = "Attachments are limited to " + std.string(WS_ATTACHMENT_MAX_BYTES / (1024 * 1024)) + " MB per prompt"];
+
+        image = content_type.starts("image/");
+        image_type = image ? ws_attachment_image_type(content_type) : "";
+        filename = ws_unique_filename(dir_abs, ws_safe_filename(name));
+        rel = dir_rel + "/" + filename;
+        abs = dir_abs + "/" + filename;
+
+        if(!fileio.write_file(abs, bytes))
+            return [ok = false, error = "Cannot write attachment: " + rel];
+
+        saved.push_back([
+            id = "att-" + std.string(i + 1),
+            name = name,
+            filename = filename,
+            content_type = content_type,
+            size = size,
+            image = json.bool(image),
+            image_type = image_type,
+            path = rel,
+            abs_path = abs,
+        ]);
+    }
+
+    return [ok = true, attachments = saved];
+}
+
+// The prompt as the worker sees it: the user's text plus the attachment
+// metadata block (paths relative to the workspace root).
+ws_attachment_prompt(prompt, attachments) {
+    text = ws_str(prompt).strip();
+
+    if(!std.is_list(attachments) || !attachments.size())
+        return text;
+
+    lines = "";
+    for(att : attachments) {
+        if(!std.is_json(att))
+            continue;
+        path = ws_str(att.path);
+        if(!path)
+            continue;
+        name = ws_str(att.name, fileio.file_name(path));
+        content_type = ws_str(att.content_type, "application/octet-stream");
+        size = std.int(att.size);
+        kind = att.image ? "image" : "file";
+        lines = lines + "- " + kind + " \"" + name + "\" (" + content_type + ", " + std.string(size) + " bytes): " + path + "\n";
+    }
+
+    if(!lines)
+        return text;
+
+    intro = "Attachments uploaded with this prompt. Paths are relative to the workspace root. Images are also attached to this message as input images; read or open the workspace path for each file attachment.\n";
+    body = "<attachments>\n" + intro + lines + "</attachments>";
+
+    if(!text)
+        return body;
+
+    return text + "\n\n" + body;
+}
+
 // Canonical config spec for a workspace subprocess: an absolute path plus the
 // optional #profile suffix. Empty stays empty, which means "use the default".
 ws_config_spec_absolute(spec) {
@@ -997,6 +1211,7 @@ class SessionManager {
             s.mode = ws_str(s.mode, "normal");
             s.role = ws_str(s.role, "adaptive");
             s.origin = ws_str(s.origin);
+            s.attachments = std.is_list(s.attachments) ? ws_copy_attachments(s.attachments) : [];
             s.reasoning_effort = ws_str(s.reasoning_effort, "medium");
             if(!ws_valid_reasoning_effort(s.reasoning_effort))
                 s.reasoning_effort = "medium";
@@ -1394,6 +1609,7 @@ class SessionManager {
             report = s.report,
             error = s.error,
             seq = s.seq,
+            attachments = ws_copy_attachments(s.attachments),
         ];
 
         result = fileio.write_json(path, saved, true, true);
@@ -1720,8 +1936,10 @@ class SessionManager {
                 continue;
             }
 
+            s.attachments = ws_copy_attachments(s.attachments);
+
             if(ws_str(s.prompt)) {
-                send_json(sid, [type = "prompt", text = s.prompt, reasoning_effort = s.reasoning_effort]);
+                send_json(sid, [type = "prompt", text = s.prompt, reasoning_effort = s.reasoning_effort, attachments = ws_copy_attachments(s.attachments)]);
                 if(s.status == "starting")
                     s.status = "running";
                 turn_log_reset(sid, s.prompt);
@@ -1757,7 +1975,7 @@ class SessionManager {
     // gateway over ShizoNet, "goal" a scheduled goal, "" unknown). It travels with the
     // task-finished event, so a chat gateway can stay quiet about turns the owner is
     // watching in the web interface.
-    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "") {
+    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "", attachments = None, attachments_prepared = false) {
         path = workspace_path(workspace_id);
 
         if(!path)
@@ -1779,11 +1997,28 @@ class SessionManager {
             return [ok = false, error = "reasoning_effort must be low, medium, or high"];
 
         title = ws_str(title).strip();
-        prompt = ws_str(prompt).strip();
+        original_prompt = ws_str(prompt).strip();
+        saved_attachments = [];
+
+        if(std.is_list(attachments) && attachments.size()) {
+            if(attachments_prepared) {
+                saved_attachments = ws_copy_attachments(attachments);
+            } else {
+                prepared = ws_save_attachments(path, attachments);
+                if(!prepared.ok)
+                    return [ok = false, error = prepared.error];
+                saved_attachments = prepared.attachments;
+            }
+        }
+
+        prompt = ws_attachment_prompt(original_prompt, saved_attachments);
 
         if(!title) {
-            if(prompt) {
-                title = ws_title_from(prompt, 48);
+            if(original_prompt) {
+                title = ws_title_from(original_prompt, 48);
+            } else if(saved_attachments.size()) {
+                first_name = ws_str(saved_attachments[0].name);
+                title = ws_title_from(first_name ? first_name : "Attachments", 48);
             } else {
                 n = 0;
                 for(k, s : sessions) {
@@ -1815,6 +2050,7 @@ class SessionManager {
             reasoning_effort = reasoning_effort,
             status = full ? "queued" : "starting",
             prompt = prompt,
+            attachments = ws_copy_attachments(saved_attachments),
             events = [],
             chat_history_size_at_prompt = 0,
             token_usage = 0,
@@ -1844,13 +2080,13 @@ class SessionManager {
         if(full) {
             if(prompt) {
                 turn_log_reset(sid, prompt);
-                push_event(s, "user", [text = prompt]);
+                push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
                 push_event(s, "status", [status = "queued"]);
                 save_session(sid);
             }
 
             dispatch_queue();
-            return [ok = true, session = session_view(sid)];
+            return [ok = true, prompt = prompt, session = session_view(sid)];
         }
 
         if(!spawn(sid)) {
@@ -1860,12 +2096,12 @@ class SessionManager {
         }
 
         if(prompt) {
-            send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort]);
+            send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort, attachments = ws_copy_attachments(saved_attachments)]);
             // a spawn hook may already have set the status (a test fake); do not overwrite it
             if(s.status == "starting")
                 s.status = "running";
             turn_log_reset(sid, prompt);
-            push_event(s, "user", [text = prompt]);
+            push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
             push_event(s, "status", [status = s.status]);
         }
 
@@ -1878,12 +2114,12 @@ class SessionManager {
             this.pump(sid);
         }).run();
 
-        return [ok = true, session = session_view(sid)];
+        return [ok = true, prompt = prompt, session = session_view(sid)];
     }
 
 // interactive = false: the prompt comes from the node itself (a goal run that is
     // told to wrap up, an architecture job), not from a person
-    send_prompt(sid, prompt, reasoning_effort = None, interactive = true) {
+    send_prompt(sid, prompt, reasoning_effort = None, interactive = true, attachments = None, attachments_prepared = false) {
         s = session_record(sid);
 
         if(!s)
@@ -1895,7 +2131,24 @@ class SessionManager {
         if(deleting_sessions[sid])
             return [ok = false, error = "session deletion is in progress"];
 
-        prompt = ws_str(prompt).strip();
+        original_prompt = ws_str(prompt).strip();
+        saved_attachments = [];
+
+        if(std.is_list(attachments) && attachments.size()) {
+            if(attachments_prepared) {
+                saved_attachments = ws_copy_attachments(attachments);
+            } else {
+                workspace = workspace_path(s.workspace_id);
+                if(!workspace)
+                    return [ok = false, error = "unknown workspace"];
+                prepared = ws_save_attachments(workspace, attachments);
+                if(!prepared.ok)
+                    return [ok = false, error = prepared.error];
+                saved_attachments = prepared.attachments;
+            }
+        }
+
+        prompt = ws_attachment_prompt(original_prompt, saved_attachments);
 
         if(!prompt)
             return [ok = false, error = "empty prompt"];
@@ -1910,7 +2163,12 @@ class SessionManager {
         // "+" creates an empty session with a placeholder title.
         // prompt names it from the request text.
         if(!s.title || s.title.starts("Session ")) {
-            s.title = ws_title_from(prompt, 48);
+            if(original_prompt) {
+                s.title = ws_title_from(original_prompt, 48);
+            } else if(saved_attachments.size()) {
+                first_name = ws_str(saved_attachments[0].name);
+                s.title = ws_title_from(first_name ? first_name : "Attachments", 48);
+            }
         }
 
         history = session_chat_history(sid);
@@ -1923,9 +2181,10 @@ class SessionManager {
         // A prompt while the subprocess is generating updates its running task
         // (miniagent.task_update); an interrupt would stop that task instead.
         if(p && p.running()) {
-            send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort]);
+            send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort, attachments = ws_copy_attachments(saved_attachments)]);
 
             s.prompt = prompt;
+            s.attachments = ws_copy_attachments(saved_attachments);
             live_texts[sid] = "";
             live_text_seqs[sid] = s.seq;
             s.chat_history_size_at_prompt = history.size();
@@ -1934,29 +2193,33 @@ class SessionManager {
             if(interactive)
                 last_interactive_ms = std.millis();
             turn_log_reset(sid, prompt);
-            push_event(s, "user", [text = prompt]);
+            push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
             push_event(s, "status", [status = "running"]);
             save_session(sid);
 
-            return [ok = true, session = session_view(sid)];
+            return [ok = true, prompt = prompt, session = session_view(sid)];
         }
 
         // The session is accepted but not started yet: the follow-up is part of the
         // same task and is appended to the prompt that will run when a slot frees.
         if(s.status == "queued") {
             s.prompt = ws_str(s.prompt) ? ws_str(s.prompt) + "\n\n" + prompt : prompt;
+            if(saved_attachments.size())
+                s.attachments = ws_concat_attachments(s.attachments, saved_attachments);
+            else
+                s.attachments = ws_copy_attachments(s.attachments);
             s.chat_history_size_at_prompt = history.size();
             s.updated = std.millis();
             if(!queue_contains(sid))
                 queue.push_back(sid);
 
             turn_log_reset(sid, s.prompt);
-            push_event(s, "user", [text = prompt]);
+            push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
             push_event(s, "status", [status = "queued"]);
             save_session(sid);
 
             dispatch_queue();
-            return [ok = true, session = session_view(sid)];
+            return [ok = true, prompt = prompt, session = session_view(sid)];
         }
 
         cs = std.critical_section_named("workspace_sessions");
@@ -1964,6 +2227,7 @@ class SessionManager {
         if(active_count() >= max_sessions()) {
             s.status = "queued";
             s.prompt = prompt;
+            s.attachments = ws_copy_attachments(saved_attachments);
             s.attempts = 0;
             s.report = "";
             s.error = "";
@@ -1974,12 +2238,12 @@ class SessionManager {
             cs.release();
 
             turn_log_reset(sid, prompt);
-            push_event(s, "user", [text = prompt]);
+            push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
             push_event(s, "status", [status = "queued"]);
             save_session(sid);
 
             dispatch_queue();
-            return [ok = true, session = session_view(sid)];
+            return [ok = true, prompt = prompt, session = session_view(sid)];
         }
 
         cs.release();
@@ -1988,6 +2252,7 @@ class SessionManager {
         s.attempts = 0;
         s.report = "";
         s.error = "";
+        s.attachments = ws_copy_attachments(saved_attachments);
 
         if(!spawn(sid)) {
             sessions.erase(sid);
@@ -2002,9 +2267,10 @@ class SessionManager {
             }).run();
         }
 
-        send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort]);
+        send_json(sid, [type = "prompt", text = prompt, reasoning_effort = s.reasoning_effort, attachments = ws_copy_attachments(saved_attachments)]);
 
         s.prompt = prompt;
+        s.attachments = ws_copy_attachments(saved_attachments);
         live_texts[sid] = "";
         live_text_seqs[sid] = s.seq;
         s.chat_history_size_at_prompt = history.size();
@@ -2013,11 +2279,11 @@ class SessionManager {
         if(interactive)
             last_interactive_ms = std.millis();
         turn_log_reset(sid, prompt);
-        push_event(s, "user", [text = prompt]);
+        push_event(s, "user", [text = prompt, attachments = ws_copy_attachments(saved_attachments)]);
         push_event(s, "status", [status = "running"]);
         save_session(sid);
 
-        return [ok = true, session = session_view(sid)];
+        return [ok = true, prompt = prompt, session = session_view(sid)];
     }
 
     set_mode(sid, mode) {
@@ -2659,8 +2925,10 @@ class PromptScheduler {
 
             if(std.is_list(data)) {
                 for(rec : data) {
-                    if(std.is_json(rec) && ws_str(rec.id))
+                    if(std.is_json(rec) && ws_str(rec.id)) {
+                        rec.attachments = ws_copy_attachments(rec.attachments);
                         items[ws_str(rec.id)] = rec;
+                    }
                 }
             }
         } catch(e) {
@@ -2718,15 +2986,17 @@ class PromptScheduler {
             items.erase(k);
     }
 
-    add(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium") {
+    add(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium", attachments = None) {
         prompt = ws_str(prompt).strip();
-        if(!prompt)
+        saved_attachments = ws_copy_attachments(attachments);
+        if(!prompt && !saved_attachments.size())
             return None;
 
         due = std.float(std.string(due));
         rec = [
             id = "sp-" + std.random_hash(6),
             prompt = prompt,
+            attachments = saved_attachments,
             due = due,
             created = now(),
             session_id = ws_str(session_id),
@@ -2763,14 +3033,18 @@ class PromptScheduler {
         n = now();
         sid = ws_str(rec.session_id);
         effort = ws_str(rec.reasoning_effort, "medium");
+        attachments = ws_copy_attachments(rec.attachments);
         sent = false;
+        res = None;
 
         if(sid) {
             try {
                 s = manager.get_session(sid);
 
                 if(s && ws_str(s.workspace_id) == workspace_id) {
-                    res = manager.send_prompt(sid, rec.prompt, effort);
+                    res = attachments.size()
+                        ? manager.send_prompt(sid, rec.prompt, effort, true, attachments, true)
+                        : manager.send_prompt(sid, rec.prompt, effort);
                     if(std.is_json(res) && res.ok)
                         sent = true;
                 }
@@ -2779,7 +3053,11 @@ class PromptScheduler {
 
         if(!sent) {
             try {
-                res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule");
+                if(attachments.size()) {
+                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule", attachments, true);
+                } else {
+                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule");
+                }
                 if(std.is_json(res) && res.ok) {
                     sent = true;
                     rec.session_id = ws_str(res.session.id);
@@ -2984,10 +3262,10 @@ res = manager.create_session(id, ws_str(name), "normal", ws_str(goal), role, "me
         }
     }
 
-    add_scheduled_prompt(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium") {
+    add_scheduled_prompt(prompt, due, session_id = "", mode = "normal", title = "", reasoning_effort = "medium", attachments = None) {
         if(!prompts)
             return None;
-        return prompts.add(prompt, due, session_id, mode, title, reasoning_effort);
+        return prompts.add(prompt, due, session_id, mode, title, reasoning_effort, attachments);
     }
 
     cancel_scheduled_prompt(id) {
@@ -3883,11 +4161,12 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         prompt = node_api_get(body, "prompt");
         role = node_api_get(body, "role", "adaptive");
         reasoning_effort = node_api_get(body, "reasoning_effort", "medium");
+        attachments = ws_body_attachments(body);
 
         if(!workspaces_get_scheduler(ctx, workspace_id))
             return node_api_err("workspace goal scheduler unavailable", 409);
 
-        res = ctx.manager.create_session(workspace_id, title, mode, prompt, role, reasoning_effort, "web");
+        res = ctx.manager.create_session(workspace_id, title, mode, prompt, role, reasoning_effort, "web", attachments);
 
         if(!res.ok)
             return node_api_err(res.error, 409);
@@ -3928,8 +4207,9 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             return node_api_err("Invalid request body");
 
         prompt = node_api_get(body, "prompt");
+        attachments = ws_body_attachments(body);
 
-        if(prompt.strip().empty())
+        if(prompt.strip().empty() && !(std.is_list(attachments) && attachments.size()))
             return node_api_err("Missing 'prompt'");
 
         due_text = node_api_get(body, "due");
@@ -3942,7 +4222,15 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         if(due <= 0)
             return node_api_err("Invalid 'due' epoch seconds");
 
-        rec = w.add_scheduled_prompt(prompt, due, node_api_get(body, "session_id"), node_api_get(body, "mode", "normal"), node_api_get(body, "title"), node_api_get(body, "reasoning_effort", "medium"));
+        saved_attachments = [];
+        if(std.is_list(attachments) && attachments.size()) {
+            saved = ws_save_attachments(w.path, attachments);
+            if(!saved.ok)
+                return node_api_err(saved.error);
+            saved_attachments = saved.attachments;
+        }
+
+        rec = w.add_scheduled_prompt(prompt, due, node_api_get(body, "session_id"), node_api_get(body, "mode", "normal"), node_api_get(body, "title"), node_api_get(body, "reasoning_effort", "medium"), saved_attachments);
 
         if(!rec)
             return node_api_err("could not schedule the prompt");
@@ -4427,16 +4715,23 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
 
         prompt = node_api_get(body, "prompt");
         reasoning_effort = node_api_get(body, "reasoning_effort", None);
+        attachments = ws_body_attachments(body);
 
-        if(prompt.strip().empty())
+        if(prompt.strip().empty() && !(std.is_list(attachments) && attachments.size()))
             return node_api_err("Missing 'prompt'");
 
-        res = ctx.manager.send_prompt(sid, prompt, reasoning_effort);
+        res = ctx.manager.send_prompt(sid, prompt, reasoning_effort, true, attachments);
 
         if(!res.ok)
             return node_api_err(res.error, 409);
 
-        return node_api_ok([session_id = sid, status = res.session.status]);
+        effective_prompt = ws_str(res.prompt, ws_str(res.session.prompt));
+        return node_api_ok([
+            session_id = sid,
+            status = res.session.status,
+            prompt = effective_prompt,
+            attachments = res.session.attachments,
+        ]);
     });
 
     server.route("POST", "^/api/sessions/([0-9a-zA-Z_-]+)/mode$", [ctx, token](req, writer) {

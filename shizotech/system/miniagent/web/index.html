@@ -106,6 +106,7 @@
 
             <div class="composer">
               <textarea id="promptInput" rows="3" placeholder="Write a prompt…  (Ctrl+Enter sends)"></textarea>
+              <div id="composerAttachments" class="composer-attachments hidden" aria-live="polite"></div>
               <div class="composer-actions">
                 <label class="composer-effort" for="reasoningEffort">
                   <span>Reasoning</span>
@@ -116,6 +117,10 @@
                   </select>
                 </label>
                 <span id="composerHint" class="composer-hint"></span>
+                <label id="btnAttachFiles" class="btn composer-attach" title="Attach files to the next prompt (images are sent as images; other files are saved in the workspace)">
+                  <i class="fa-solid fa-paperclip"></i><span>Attach</span>
+                  <input id="promptFiles" type="file" multiple aria-label="Attach files to the next prompt" />
+                </label>
                 <button id="btnSchedulePrompt" class="btn" title="Send this prompt later (scheduled)">
                   <i class="fa-solid fa-clock"></i> Schedule
                 </button>

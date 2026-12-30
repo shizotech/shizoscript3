@@ -1,0 +1,127 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  miniagent_inject_image_selftest.shio — multi-image injection (#1150)
+//
+//  Stubs the LLM API of miniagent and checks that inject_image queues images
+//  for the next task/prompt (multiple images) and during a running generation
+//  (including when a live task_update prompt comes with them).
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "miniagent"
+
+passed = 0;
+failed = 0;
+
+check(cond, label) {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label);
+    }
+}
+
+class FakeContext {
+    body = [messages = []];
+    token_estimate(prompt) { return 0; }
+    token_count_prompt(prompt) { return 0; }
+}
+
+class FakeLlmApi {
+    context = FakeContext();
+    records = [];
+    images = [];
+    agent = None;
+    live_inject = false;
+    live_task_update = false;
+    live_only_prompt = false;
+    stop_calls = 0;
+
+    add_tool(name, description, params, callback) {}
+    add_image_url(url) {}
+    add_image_raw(raw, img_type = "png") {
+        images.push_back([raw = raw, image_type = img_type]);
+    }
+    get_models() { return []; }
+    set_model(model) {}
+    set_reasoning_effort(effort) {}
+    stop() { stop_calls++; }
+    task(prompt) {
+        snapshot = images.copy();
+        images = [];
+        records.push_back([prompt = prompt, images = snapshot]);
+        if(records.size() == 1 && live_inject && agent) {
+            if(live_task_update)
+                agent.task_update("live update prompt");
+            if(live_only_prompt) {
+                agent.inject_image("prompted-live", "png", "Live image-only prompt");
+                agent.inject_image("prompted-live-2", "gif");
+            } else {
+                agent.inject_image("live-one", "png");
+                agent.inject_image("live-two", "gif");
+            }
+        }
+        return "fake result";
+    }
+}
+
+cfg = ModelConfig();
+cfg.set("http://127.0.0.1:1234/v1", "", "fake-model", 128000, 0, false);
+
+agent = miniagent(cfg, "adaptive");
+agent.use_finalize = false;
+fake = FakeLlmApi();
+fake.agent = agent;
+agent.llm_api = fake;
+
+// 1. pending images before task(): multiple images attach to the first prompt
+r1 = agent.inject_image("pending-png", "png");
+r2 = agent.inject_image("pending-jpg", "jpg");
+check(r1.contains("next prompt") && r2.contains("next prompt"), "inject_image queues images when the agent is idle");
+res = agent.task("hello pending");
+check(fake.records.size() == 1 && fake.records[0].prompt == "hello pending", "first task keeps its prompt");
+check(fake.records[0].images.size() == 2 && fake.records[0].images[0].raw == "pending-png" && fake.records[0].images[0].image_type == "png" && fake.records[0].images[1].raw == "pending-jpg" && fake.records[0].images[1].image_type == "jpg", "all pending images attach to the first prompt");
+
+// 2. inject_images with a list also queues in order
+fake.records = [];
+agent.inject_images([
+    [raw_image = "list-one", image_type = "webp"],
+    [raw_image = "list-two", image_type = "jpeg"],
+]);
+res = agent.task("hello list");
+check(fake.records.size() == 1 && fake.records[0].images.size() == 2 && fake.records[0].images[0].raw == "list-one" && fake.records[0].images[1].raw == "list-two", "inject_images queues every image of the list");
+
+// 3. inject_visual_prompt stays compatible: one image with the default prompt
+fake.records = [];
+rvis = agent.inject_visual_prompt("visual-png", "png");
+check(rvis.contains("requested image"), "inject_visual_prompt returns the compatibility message");
+res = agent.task("ignored when override prompt");
+check(fake.records.size() == 1 && fake.records[0].prompt == "Here is the requested image." && fake.records[0].images.size() == 1 && fake.records[0].images[0].raw == "visual-png", "inject_visual_prompt attaches its image and default prompt");
+
+// 4. live injection while a generation runs: images without a prompt keep the task_update prompt
+fake.records = [];
+fake.live_task_update = true;
+fake.live_inject = true;
+res = agent.task("start live turn");
+check(fake.records.size() == 2, "live image injection continues the same generation");
+check(fake.records[0].prompt == "start live turn" && fake.records[0].images.size() == 0, "first generation started with no images");
+check(fake.records[1].prompt == "live update prompt" && fake.records[1].images.size() == 2 && fake.records[1].images[0].raw == "live-one" && fake.records[1].images[1].raw == "live-two", "both live images attach to the injected prompt");
+check(fake.stop_calls >= 2, "stop(false) ends only the generation stream, not the agent tree");
+
+// 5. live injection with its own prompt (no task_update) uses that prompt
+fake.records = [];
+fake.live_task_update = false;
+fake.live_only_prompt = true;
+fake.live_inject = true;
+res = agent.task("start prompted live turn");
+check(fake.records.size() == 2 && fake.records[1].prompt == "Live image-only prompt" && fake.records[1].images.size() == 2 && fake.records[1].images[0].raw == "prompted-live" && fake.records[1].images[1].raw == "prompted-live-2", "a live inject_image prompt replaces the repeated prompt and keeps both images");
+
+std.print("miniagent_inject_image_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+
+std.print("PASSED");
+std.exitprocess(0);

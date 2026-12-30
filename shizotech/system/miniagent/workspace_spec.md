@@ -74,7 +74,7 @@ The description is what a gateway's router agent reads when it picks the workspa
 {"id":"...","workspace_id":"...","title":"...","mode":"normal|goal",
  "reasoning_effort":"low|medium|high",
  "status":"queued|starting|running|waiting|done|failed|question|stopped",
- "prompt":"...","events":[...],"chat_history_size_at_prompt":0,
+ "prompt":"...","attachments":[...],"events":[...],"chat_history_size_at_prompt":0,
  "token_usage":0,"created":123,"updated":123,
  "origin":"web|net|"}
 ```
@@ -82,15 +82,18 @@ The description is what a gateway's router agent reads when it picks the workspa
 Routes:
 
 - `GET /api/workspaces/<id>/sessions`
-- `POST /api/workspaces/<id>/sessions` body `{title?, mode?, prompt?, reasoning_effort?}`; effort defaults to
+- `POST /api/workspaces/<id>/sessions` body `{title?, mode?, prompt?, reasoning_effort?, attachments?}`; effort defaults to
   `medium` and accepts `low`, `medium` or `high`. At most `max_sessions` sessions run at once; a session created
-  while all slots are busy is accepted as `status = "queued"` and started when a slot frees.
+  while all slots are busy is accepted as `status = "queued"` and started when a slot frees. `attachments` is an
+  optional list of uploaded files (`{name, content_type, data}` with base64 `data`; see "Prompt attachments").
 - `GET /api/sessions/<id>` includes the complete `chat_history` plus in-flight `live_text`; the event array is only a bounded replay window and must not be used as the full transcript. While a turn runs it also has `turn` (the turn so far as items, below) and `turn_seq` (the `seq` of the last event that is in it), and its `status` is the current one.
   - The web page asks for a **chunk**: `?history_max_bytes=<n>&history_view=web` returns the newest messages (at most `n` serialized bytes, images/audio payloads dropped, very long text clipped) with `chat_history_total`, `chat_history_offset`, `chat_history_count` and `chat_history_more`. `?history_before=<offset>&history_max_bytes=<n>&history_view=web` returns the chunk before it. Without these parameters the complete history is returned. A long transcript then does not time out over ShizoNet (`web_ui.shio` proxy, `dashboard.js`).
 - `GET /api/sessions/<id>/events?since=<seq>&wait=<ms>` => `{session_id, status, seq, terminal, events}`: the events of the stream as JSON. It answers at once when there are newer ones or the session is terminal, otherwise when one arrives or after `wait` (at most 10 s). For a caller that cannot hold an SSE stream: a node that serves another node's session (`web_ui_remote_stream`).
 - `DELETE /api/sessions/<id>` stops the worker if needed and permanently removes that session's stored files.
-- `POST /api/sessions/<id>/prompt` body `{prompt, reasoning_effort?}`; an effort override is persisted,
-  then the running turn is interrupted and the new prompt is sent.
+- `POST /api/sessions/<id>/prompt` body `{prompt, reasoning_effort?, attachments?}`; an effort override is persisted,
+  then the running turn is interrupted and the new prompt is sent. `prompt` may be empty when `attachments` is
+  non-empty; the response returns the effective `prompt` (original text plus the attachment metadata block) and
+  the saved attachment metadata (`session_id`, `status`, `prompt`, `attachments`).
 - `POST /api/sessions/<id>/mode` body `{mode}`.
 - `POST /api/sessions/<id>/effort` body `{reasoning_effort}`; persists `low`, `medium` or `high` for every
   future turn and returns the updated session.
@@ -101,7 +104,7 @@ Routes:
   session ID.
 - `GET /api/live?since=<rev>&wait=<ms>&workspace=<id>` => the live feed, below.
 - `GET /api/tasks/overview` => `{workspaces: [{id, name, goals, sessions}]}`, the tasks of every workspace in one answer (the "All tasks" view asks each node once).
-- `GET /api/workspaces/<id>/scheduled-prompts` => `{scheduled_prompts: [...]}`; `POST` body `{prompt, due, session_id?, mode?, title?, reasoning_effort?}` adds a pending prompt due at epoch seconds `due`; `DELETE /api/workspaces/<id>/scheduled-prompts/<prompt_id>` cancels it (`PromptScheduler`, below).
+- `GET /api/workspaces/<id>/scheduled-prompts` => `{scheduled_prompts: [...]}`; `POST` body `{prompt, due, session_id?, mode?, title?, reasoning_effort?, attachments?}` adds a pending prompt due at epoch seconds `due` (`prompt` may be empty with `attachments`); `DELETE /api/workspaces/<id>/scheduled-prompts/<prompt_id>` cancels it (`PromptScheduler`, below).
 - `GET / PUT /api/workspaces/<id>/share`, `POST /api/workspaces/<id>/share/accounts`, `DELETE /api/workspaces/<id>/share/accounts/<username>` — admin sharing API and account management over HTTP (`share.shio`, below).
 
 `origin` says who started the session: `web` (a route of this API over HTTP), `net` (a gateway
@@ -154,13 +157,27 @@ looks at the state every 250 ms and counts `rev` up when it differs:
 
 The same route works for another node through `/api/nodes/<id>/api/live`.
 
+### Prompt attachments (#1150)
+
+A prompt may carry `attachments`: a JSON list of `{name, content_type, data}` objects where `data` is base64.
+The node decodes and saves them per prompt under `<workspace>/.megamind/tmp/uploads/<batch>/<safe-name>`
+(24 files / 24 MB total maximum). The saved metadata per file is
+`{id, name, filename, content_type, size, image, image_type, path, abs_path}`, with `path` relative to the
+workspace root. `ws_attachment_prompt()` appends an `<attachments>` block to the user prompt text with each
+original name, MIME type, byte size, image/file kind and workspace-relative path; an empty prompt becomes just
+that block. The protocol prompt then also carries `attachments` metadata. `workspace_agent.shio` reads every
+`image: true` file and queues it through `miniagent.inject_image(raw_image, image_type)` (multiple images per
+prompt supported; `inject_visual_prompt` delegates to the same); non-image files remain workspace paths the
+agent can read with its file tools. The session stores the metadata in `session.json` for display/continuation;
+a queued follow-up concatenates both the prompt text and the attachment metadata.
+
 ### Scheduled prompts (#1114)
 
 `PromptScheduler` is the per-workspace scheduler for prompts a user writes in the dashboard to send
 later. Pending records live in `<workspace>/.megamind/scheduled_prompts.json`:
 
 ```json
-{"id":"sp-…","prompt":"…","due":1792300000,"created":1792200000,
+{"id":"sp-…","prompt":"…","attachments":[...],"due":1792300000,"created":1792200000,
  "session_id":"…","mode":"normal","title":"…","reasoning_effort":"medium","status":"pending"}
 ```
 
@@ -226,7 +243,7 @@ server. Settings and sessions live in `<miniagent_home>/shares/<workspace_id>.js
 It reads stdin JSON lines:
 
 ```json
-{"type":"prompt","text":"...","reasoning_effort":"low|medium|high"}
+{"type":"prompt","text":"...","reasoning_effort":"low|medium|high","attachments":[{"path":"...","image":true,"image_type":"png"}]}
 {"type":"interrupt"}
 {"type":"mode","mode":"normal|goal"}
 {"type":"stop"}
