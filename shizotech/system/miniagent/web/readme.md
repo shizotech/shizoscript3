@@ -104,6 +104,13 @@ never stops the worker. The task form is a sibling of `taskContent`, so a task u
 open form and its typed values intact. The separate `tasks/` worker-pool page is a legacy page
 denied at `/tasks`; the dashboard's Tasks tab uses the workspace goal/task API instead.
 
+The fixed **ALL NODES** row sits above every real node (`all_nodes: true` in `/api/nodes`). Its `+`
+opens the node-group dialog (`#workspaceGroupField` checkboxes of real nodes, the folder field
+hidden); a created group workspace shows a `group` badge and the grouped node names, starts a
+`meta` orchestrator session on the first prompt and hides the Architecture tab (no board). The page
+talks to its API through the same node prefix (`/api/nodes/all-nodes/api/...`, including the session
+stream); all node-group list requests and the proxy are unchanged for regular nodes.
+
 Settings are per node (the select at the top of the dialog): the session limit, the
 Telegram gateway (`GET / PUT /api/gateway`; the token field is write-only, the status and the
 last log lines of the gateway process refresh while the dialog is open) and the model endpoints
@@ -175,3 +182,7 @@ The composer has a Schedule button (`#btnSchedulePrompt`): it opens a dialog to 
 The composer's **Attach** button (`#btnAttachFiles` → hidden `#promptFiles`, multiple file input) queues files for the next prompt. Selected files show as removable chips above the composer actions (`state.composerFiles`, up to 24 files / 24 MB total; `FileReader` turns them into base64 JSON). They travel with both `POST /api/workspaces/<id>/sessions` and `POST /api/sessions/<id>/prompt` (and with scheduled prompts), so remote nodes and the shared invite view use the same path; the HTTP request limit is raised to 48 MB for the base64 payload.
 
 The backend (`SessionManager`, `ws_save_attachments`, `ws_attachment_prompt`) decodes each prompt's attachments into one temp directory in the workspace: `<workspace>/.megamind/tmp/uploads/<batch>/<safe-name>`. The prompt text sent to the worker gets an `<attachments>` block appended with each original name, MIME type, byte size, image/file kind and the workspace-relative temp path. Images are additionally sent in the protocol prompt entries as `{path, image: true, image_type}`; the workspace agent reads them and calls `miniagent.inject_image(raw_image, image_type)` before its turn (multiple images supported; `inject_visual_prompt` stays compatible). Non-image files stay on disk as workspace paths the model can read with its file tools. Images are also on disk at the same temp path and shown as image entries in the metadata block.
+
+## Sent-file downloads (send_file)
+
+A `file` event of a session (a worker's `send_file(path, caption)`) records the file on the session (`files`: id, name, workspace-relative path, bytes, caption; persisted in `session.json`) and carries the `id` in the event. The session header above the chat (`#sessionFiles`, `renderSessionFiles`) lists the recorded files as download buttons (`#sessionFiles .session-file`), and the live file notice in the chat has a Download button too (`#chatMessages .notice-download`). Both call `downloadSessionFile(fileId)`: `api(node).get('/api/sessions/<id>/file?id=<file-id>')` asks the node of the session for the file freshly (through `/api/nodes/<id>/api/...` over ShizoNet for a remote node, and through the invite prefix on a shared page), turns the base64 JSON `data` into a `Blob` and downloads it with the original file name. The file is never cached in the browser, so every click downloads the current bytes from the node's workspace disk and the files remain available after the turn ended and after reloading the session. A missing file or unknown id toasts the node's error.

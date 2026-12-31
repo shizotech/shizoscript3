@@ -20,6 +20,8 @@ import subprocess;
 
 WS_SETTINGS_FILE = "settings.json";
 WS_REGISTRY_FILE = "workspaces.json";
+WS_GROUP_KIND = "all_nodes";       // a workspace that groups nodes (ALL NODES node)
+WS_META_ROLE = "meta";            // the orchestrator agent role of such a workspace
 WS_DEFAULT_MAX_SESSIONS = 2;
 WS_MAX_SESSIONS_LIMIT = 64;
 // issue #907 always-retry: no attempt cap; backoff is capped at 30 s.
@@ -135,6 +137,154 @@ ws_safe_filename(name) {
         out = out.substr(0, 100);
     return out;
 }
+
+// ── files a session sent with send_file (the web UI downloads them fresh) ──
+// A sent file is recorded on the session (id, name, workspace path, size) and the
+// bytes stay on the node's disk: GET /api/sessions/<id>/file?id=<id> reads them
+// again on every download, so the same file can be collected any time and from
+// any web UI (a remote node over ShizoNet returns the bytes base64 in JSON).
+ws_download_content_type(name) {
+    ext = fileio.file_ext(ws_str(name)).lowercase();
+    if(ext == "png") return "image/png";
+    if(ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if(ext == "gif") return "image/gif";
+    if(ext == "webp") return "image/webp";
+    if(ext == "bmp") return "image/bmp";
+    if(ext == "svg") return "image/svg+xml";
+    if(ext == "txt" || ext == "log") return "text/plain";
+    if(ext == "md" || ext == "markdown") return "text/markdown";
+    if(ext == "json") return "application/json";
+    if(ext == "html" || ext == "htm") return "text/html";
+    if(ext == "css") return "text/css";
+    if(ext == "js") return "application/javascript";
+    if(ext == "csv") return "text/csv";
+    if(ext == "xml") return "application/xml";
+    if(ext == "pdf") return "application/pdf";
+    if(ext == "zip") return "application/zip";
+    return "application/octet-stream";
+}
+
+// A relative path is relative to the workspace directory of the session; an
+// absolute path sent by the agent is read as it was given.
+ws_file_resolve_path(root, path) {
+    path = ws_str(path).strip().replace("\\", "/");
+    root = ws_str(root).strip().replace("\\", "/");
+
+    if(!path)
+        return "";
+
+    if(path.starts("/") || (path.length() > 2 && path.substr(1, 1) == ":"))
+        return path;
+
+    for(path.starts("./"))
+        path = path.substr(2);
+
+    for(root.ends("/"))
+        root = root.substr(0, root.length() - 1);
+
+    if(!root)
+        return path;
+
+    return root + "/" + path;
+}
+
+ws_session_files_copy(list) {
+    out = [];
+    if(std.is_list(list)) {
+        for(item : list)
+            out.push_back(std.is_json(item) ? item.copy() : item);
+    }
+    return out;
+}
+
+ws_session_files_normalize(list) {
+    out = [];
+    if(!std.is_list(list))
+        return out;
+
+    for(item : list) {
+        if(!std.is_json(item))
+            continue;
+
+        id = ws_str(item.id).strip();
+        if(!id)
+            continue;
+
+        name = ws_str(item.name, "file");
+        out.push_back([
+            id = id,
+            name = name,
+            bytes = std.int(item.bytes),
+            caption = ws_str(item.caption),
+            path = ws_str(item.path, name),
+            content_type = ws_str(item.content_type, ws_download_content_type(name)),
+            time = std.int(item.time),
+        ]);
+    }
+
+    return out;
+}
+
+// Old sessions recorded a file event without a `files` entry: rebuild the list
+// from the events (the path falls back to the file name at the workspace root).
+ws_session_files_from_events(events) {
+    out = [];
+    if(!std.is_list(events))
+        return out;
+
+    n = 0;
+
+    for(e : events) {
+        if(!std.is_json(e) || ws_str(e.type) != "file")
+            continue;
+
+        n++;
+        name = ws_str(e.name, "file");
+        out.push_back([
+            id = ws_str(e.id, "f" + std.string(n)),
+            name = name,
+            bytes = std.int(e.bytes),
+            caption = ws_str(e.caption),
+            path = ws_str(e.path, name),
+            content_type = ws_download_content_type(name),
+            time = std.int(e.time ?? e.seq),
+        ]);
+    }
+
+    return out;
+}
+
+ws_session_file_add(s, f) {
+    if(!std.is_list(s.files))
+        s.files = [];
+
+    name = ws_str(f.name, "file");
+    rec = [
+        id = "f" + std.string(s.files.size() + 1),
+        name = name,
+        bytes = std.int(f.bytes),
+        caption = ws_str(f.caption),
+        path = ws_str(f.path, name),
+        content_type = ws_download_content_type(name),
+        time = std.millis(),
+    ];
+    s.files.push_back(rec);
+    return rec;
+}
+
+ws_session_file_find(files, id) {
+    id = ws_str(id).strip();
+    if(!id || !std.is_list(files))
+        return None;
+
+    for(rec : files) {
+        if(std.is_json(rec) && ws_str(rec.id) == id)
+            return rec;
+    }
+
+    return None;
+}
+
 
 ws_unique_filename(dir, filename) {
     ext = fileio.file_ext(filename);
@@ -321,6 +471,33 @@ ws_config_ready(spec) {
 ws_valid_reasoning_effort(value) {
     effort = ws_str(value).lowercase();
     return effort == "low" || effort == "medium" || effort == "high";
+}
+
+// Node ids of an ALL NODES workspace group: stripped, unique, stable order.
+ws_node_ids(list) {
+    out = [];
+    seen = [];
+
+    if(std.is_list(list)) {
+        for(item : list) {
+            id = ws_str(item).strip();
+
+            if(!id || id == "root" || id == WS_GROUP_KIND)
+                continue;
+
+            if(seen.has(id))
+                continue;
+
+            seen[id] = true;
+            out.push_back(id);
+        }
+    }
+
+    return out;
+}
+
+ws_is_group_record(record) {
+    return std.is_json(record) && ws_str(record.kind) == WS_GROUP_KIND;
 }
 
 ws_slug(text) {
@@ -922,7 +1099,7 @@ class WorkspaceStore {
         return None;
     }
 
-    create(name, path = "", parent = "", description = "") {
+    create(name, path = "", parent = "", description = "", extra = None) {
         cs = std.critical_section_named("workspace_store");
 
         name = ws_str(name).strip();
@@ -969,6 +1146,9 @@ class WorkspaceStore {
         existing = find_by_path(phys);
 
         if(existing) {
+            if(std.is_json(extra))
+                existing = update(existing.id, extra);
+
             cs.release();
             return [ok = true, workspace = existing, reused = true];
         }
@@ -995,6 +1175,11 @@ class WorkspaceStore {
             description = ws_str(description),
         ];
 
+        if(std.is_json(extra)) {
+            for(k, v : extra)
+                w[std.string(k)] = v;
+        }
+
         items.push_back(w);
 
         if(!save()) {
@@ -1006,6 +1191,41 @@ class WorkspaceStore {
         cs.release();
 
         return [ok = true, workspace = w.copy(), reused = false];
+    }
+
+    // Merge fields into the stored record (used when an ALL NODES group is
+    // created again with another node selection). Returns the updated copy.
+    update(id, patch) {
+        cs = std.critical_section_named("workspace_store");
+
+        id = ws_str(id);
+        found = -1;
+
+        for(i = 0; i < items.size(); i++) {
+            if(items[i].id == id) {
+                found = i;
+                break;
+            }
+        }
+
+        if(found < 0) {
+            cs.release();
+            return None;
+        }
+
+        if(std.is_json(patch)) {
+            for(k, v : patch)
+                items[found][std.string(k)] = v;
+        }
+
+        if(!save()) {
+            cs.release();
+            return None;
+        }
+
+        updated = items[found].copy();
+        cs.release();
+        return updated;
     }
 
     delete(id) {
@@ -1112,11 +1332,15 @@ class SessionManager {
     last_interactive_ms = 0;
     saved_at = [];          // session id -> std.millis_steady() of the last session.json write
     turn_logs = [];         // session id -> the running turn as items (see turn_log_add)
+    meta_node = None;       // ALL NODES host: handles `meta_call` lines of a meta session
+    load_node_workspace = true; // false for the ALL NODES registry (it owns no "node" workspace)
 
-    __init__(_store, _cfg_spec, _token = "") {
+    __init__(_store, _cfg_spec, _token = "", _load_node_workspace = true, _meta_node = None) {
         store = _store;
         cfg_spec = ws_config_spec_absolute(_cfg_spec);
         token = ws_str(_token);
+        meta_node = _meta_node;
+        load_node_workspace = _load_node_workspace ? true : false;
         sessions = [];
         queue = [];
         live_texts = [];
@@ -1180,7 +1404,7 @@ class SessionManager {
 
         // The node's own Workspace is outside the userspace registry.
         node_path = miniagent_node_root();
-        if(fileio.is_directory(node_path + "/.megamind/sessions"))
+        if(load_node_workspace && fileio.is_directory(node_path + "/.megamind/sessions"))
             load_workspace_sessions(node_path, "node");
     }
 
@@ -1227,6 +1451,10 @@ class SessionManager {
 
             if(!s.events || !std.is_json(s.events))
                 s.events = [];
+            s.files = ws_session_files_normalize(s.files);
+
+            if(!s.files.size())
+                s.files = ws_session_files_from_events(s.events);
 
             live_texts[s.id] = "";
             live_text_seqs[s.id] = 0;
@@ -1610,6 +1838,7 @@ class SessionManager {
             error = s.error,
             seq = s.seq,
             attachments = ws_copy_attachments(s.attachments),
+            files = ws_session_files_copy(s.files),
         ];
 
         result = fileio.write_json(path, saved, true, true);
@@ -2499,15 +2728,17 @@ class SessionManager {
             else if(type == "file") {
                 f = [
                     name = ws_str(data.name),
+                    path = ws_str(data.path),
                     bytes = std.int(data.bytes),
                     caption = ws_str(data.caption),
                     data = ws_str(data.data),
                 ];
 
                 s.updated = std.millis();
+                rec = ws_session_file_add(s, f);
                 // (the event says that a file went out, not the file: the data is megabytes)
-                push_event(s, "file", [name = f.name, bytes = f.bytes, caption = f.caption]);
-                turn_log_push(sid, [kind = "notice", text = "sent the file " + f.name + " (" + std.string(f.bytes) + " bytes)" + (f.caption ? ": " + f.caption : "")]);
+                push_event(s, "file", [id = rec.id, name = f.name, bytes = f.bytes, caption = f.caption]);
+                turn_log_push(sid, [kind = "notice", id = rec.id, name = f.name, bytes = f.bytes, caption = f.caption, text = "sent the file " + f.name + " (" + std.string(f.bytes) + " bytes)" + (f.caption ? ": " + f.caption : "")]);
                 save_session(sid);
                 file_event(f);
             }
@@ -2519,6 +2750,25 @@ class SessionManager {
                 turn_log_push(sid, [kind = "notice", text = "notification: " + msg]);
                 save_session(sid);
                 notify_user(msg);
+            }
+            else if(type == "meta_call") {
+                call_id = std.string(data.id);
+                call_name = ws_str(data.name);
+                call_args = std.is_json(data.args) ? data.args : [];
+                result = None;
+
+                if(this.meta_node) {
+                    try {
+                        result = this.meta_node.meta_call(s.workspace_id, call_name, call_args);
+                    } catch(e) {
+                        result = [ok = false, error = "The orchestrator call failed: " + ws_str(e)];
+                    }
+                } else {
+                    result = [ok = false, error = "No ALL NODES host is attached to this session manager."];
+                }
+
+                send_json(sid, [type = "meta_result", id = call_id, result = result]);
+                std.sleep(0);
             }
             else if(type == "error") {
                 s.error = ws_str(data.message);
@@ -2807,6 +3057,29 @@ class SessionManager {
         }
     }
 
+    // A task finished in another registry (ALL NODES meta sessions have their own
+    // SessionManager) is delivered to this node's listeners as it is, with the
+    // taskid / workspace_id of that session. No dedup here: the source manager
+    // already emits one terminal event per session.
+    forward_task_finished(task) {
+        if(!std.is_json(task))
+            return false;
+
+        cs = std.critical_section_named("workspace_listeners");
+        current_listeners = listeners.copy();
+        cs.release();
+
+        for(cb : current_listeners) {
+            try {
+                cb(task.copy());
+            } catch(e) {
+                std.error("[workspaces] forwarded finished listener failed: ", e);
+            }
+        }
+
+        return true;
+    }
+
     // What the goal scheduler asks before it starts background work.
     // interactive_idle_secs: seconds since a person last asked for something, a huge
     // number when nobody has since the node started. (It was a constant 0, which the
@@ -3052,11 +3325,17 @@ class PromptScheduler {
         }
 
         if(!sent) {
+            fire_role = "adaptive";
+            if(workspace) {
+                try { fire_role = ws_str(workspace.session_role, "adaptive"); } catch(e) { fire_role = "adaptive"; }
+                if(!fire_role)
+                    fire_role = "adaptive";
+            }
             try {
                 if(attachments.size()) {
-                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule", attachments, true);
+                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, fire_role, effort, "schedule", attachments, true);
                 } else {
-                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, "adaptive", effort, "schedule");
+                    res = manager.create_session(workspace_id, ws_str(rec.title), ws_str(rec.mode, "normal"), rec.prompt, fire_role, effort, "schedule");
                 }
                 if(std.is_json(res) && res.ok) {
                     sent = true;
@@ -3144,6 +3423,9 @@ class Workspace {
     path = "";
     parent = "";
     record = [];
+    kind = "";
+    nodes = [];             // node ids of an ALL NODES group workspace
+    session_role = "adaptive"; // role every session of this workspace runs as
     manager = None;
     scheduler = None;
     board = None;
@@ -3151,7 +3433,7 @@ class Workspace {
     cfg_spec = "";
     token = "";
 
-    __init__(_record, _manager, _cfg_spec, _token = "") {
+    __init__(_record, _manager, _cfg_spec, _token = "", _defer = false) {
         record = std.is_json(_record) ? _record.copy() : [];
         manager = _manager;
         cfg_spec = ws_str(_cfg_spec);
@@ -3161,6 +3443,9 @@ class Workspace {
         name = ws_str(record.name, "Workspace");
         path = ws_str(record.path);
         parent = ws_str(record.parent);
+        kind = ws_str(record.kind);
+        nodes = std.is_list(record.nodes) ? ws_node_ids(record.nodes) : [];
+        session_role = kind == WS_GROUP_KIND ? WS_META_ROLE : "adaptive";
         scheduler = None;
         board = None;
         prompts = None;
@@ -3175,21 +3460,24 @@ class Workspace {
 
             try {
                 scheduler = GoalScheduler(space, this, [workspace_id = id]);
-                scheduler.start();
+                if(!_defer)
+                    scheduler.start();
             } catch(e) {
                 std.error("[workspaces] goal scheduler failed: ", e);
                 scheduler = None;
             }
 
-            try {
-                board = ArchitectureBoard(this, path + "/.megamind/architecture", "adaptive");
-            } catch(e) {
-                std.error("[workspaces] architecture board failed: ", e);
-                board = None;
+            if(kind != WS_GROUP_KIND) {
+                try {
+                    board = ArchitectureBoard(this, path + "/.megamind/architecture", "adaptive");
+                } catch(e) {
+                    std.error("[workspaces] architecture board failed: ", e);
+                    board = None;
+                }
             }
 
             try {
-                prompts = PromptScheduler(this, manager, path + "/.megamind", true);
+                prompts = PromptScheduler(this, manager, path + "/.megamind", !_defer);
             } catch(e) {
                 std.error("[workspaces] prompt scheduler failed: ", e);
                 prompts = None;
@@ -3197,10 +3485,10 @@ class Workspace {
         }
     }
 
-    add_task(name, goal, role = "adaptive", origin = "") {
-        role = ws_str(role, "adaptive");
+    add_task(name, goal, role = "", origin = "") {
+        role = ws_str(role);
         if(!role)
-            role = "adaptive";
+            role = session_role ? session_role : "adaptive";
 
 res = manager.create_session(id, ws_str(name), "normal", ws_str(goal), role, "medium", ws_str(origin));
 
@@ -3599,13 +3887,17 @@ class WorkspaceRegistry {
     token = "";
     live = None;        // LiveFeed, made by the first /api/live request
     adopted = [];       // id -> record of a workspace outside the store (the node's own)
+    group_workspaces = false; // true for the ALL NODES registry: create() makes node groups
+    defer_schedulers = false; // true while the ALL NODES host is still being constructed
 
-    __init__(_cfg_spec, _token = "", _root = "", _projects_dir = "") {
+    __init__(_cfg_spec, _token = "", _root = "", _projects_dir = "", _load_node_workspace = true, _meta_node = None, _defer_schedulers = false) {
         cfg_spec = ws_config_spec_absolute(_cfg_spec);
         token = ws_str(_token);
+        group_workspaces = false;
+        defer_schedulers = _defer_schedulers ? true : false;
 
         store = WorkspaceStore(_root, _projects_dir);
-        manager = SessionManager(store, cfg_spec, token);
+        manager = SessionManager(store, cfg_spec, token, _load_node_workspace, _meta_node);
         workspaces = [];
         live = None;
         adopted = [];
@@ -3613,7 +3905,8 @@ class WorkspaceRegistry {
         for(rec : store.list())
             ensure(rec);
 
-        start_all_schedulers();
+        if(!defer_schedulers)
+            start_all_schedulers();
     }
 
     ensure(record) {
@@ -3623,10 +3916,18 @@ class WorkspaceRegistry {
         if(!id)
             return None;
 
-        if(workspaces.has(id))
-            return workspaces[id];
+        if(workspaces.has(id)) {
+            // A re-created group workspace updates its stored node selection; the
+            // running Workspace must see the same definition as the store record.
+            w = workspaces[id];
+            w.record = rec.copy();
+            w.kind = ws_str(rec.kind);
+            w.nodes = std.is_list(rec.nodes) ? ws_node_ids(rec.nodes) : [];
+            w.session_role = w.kind == WS_GROUP_KIND ? WS_META_ROLE : "adaptive";
+            return w;
+        }
 
-        w = Workspace(rec, manager, cfg_spec, token);
+        w = Workspace(rec, manager, cfg_spec, token, defer_schedulers);
         workspaces[id] = w;
 
         return w;
@@ -3682,8 +3983,19 @@ class WorkspaceRegistry {
         return store.tree();
     }
 
-    create(name, path = "", parent = "", description = "") {
-        res = store.create(name, path, parent, description);
+    create(name, path = "", parent = "", description = "", nodes = None) {
+        extra = None;
+
+        if(this.group_workspaces) {
+            ids = ws_node_ids(nodes);
+            extra = [
+                kind = WS_GROUP_KIND,
+                nodes = ids,
+                description = ws_str(description),
+            ];
+        }
+
+        res = store.create(name, path, parent, description, extra);
 
         if(!res.ok)
             return None;
@@ -3771,14 +4083,19 @@ class WorkspaceRegistry {
         started = 0;
 
         for(k, w : workspaces) {
-            if(!w.scheduler)
-                continue;
+            if(w.scheduler) {
+                try {
+                    w.scheduler.start();
+                    started++;
+                } catch(e) {
+                    std.error("[workspaces] scheduler start failed: ", e);
+                }
+            }
 
-            try {
-                w.scheduler.start();
-                started++;
-            } catch(e) {
-                std.error("[workspaces] scheduler start failed: ", e);
+            if(w.prompts) {
+                try { w.prompts.start(); } catch(e) {
+                    std.error("[workspaces] prompt scheduler start failed: ", e);
+                }
             }
         }
 
@@ -3918,6 +4235,67 @@ workspaces_delete_goal(ctx, workspace_id, goal_id) {
 //  HTTP API
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Server-Sent Events stream of one session. Shared by the route on the node's
+// own table and by the /api/nodes/<id>/api/... proxy for ALL NODES sessions.
+workspaces_stream_session(ctx, sid, req, writer) {
+    s = ctx.manager.get_session(sid);
+
+    if(!s) {
+        writer.write_header(404, "application/json; charset=utf-8", node_api_headers());
+        writer.write(std.string([ok = json.bool(false), error = "Unknown session"]));
+        writer.end();
+        return;
+    }
+
+    if(!writer.write_header(200, "text/event-stream", node_api_headers([
+        "Content-Type" = "text/event-stream; charset=utf-8",
+        "Cache-Control" = "no-cache",
+        "Connection" = "keep-alive",
+        "X-Accel-Buffering" = "no",
+    ])))
+        return;
+
+    writer.write_sse(std.string([session_id = sid, status = "connected"]), "status");
+
+    last_seq = node_api_int(req.query_params, "since", 0);
+    last_ping = std.millis();
+
+    for(1) {
+        if(!writer.is_client_alive())
+            break;
+
+        s = ctx.manager.get_session(sid);
+
+        if(!s)
+            break;
+
+        events = ctx.manager.session_events(sid);
+        sent = false;
+
+        for(e : events) {
+            if(e.seq > last_seq) {
+                last_seq = e.seq;
+                payload = e.copy();
+                payload.erase("type");
+                writer.write_sse(payload.compact_string(), std.string(e.type));
+                sent = true;
+            }
+        }
+
+        if(s.status == "done" || s.status == "failed" || s.status == "question" || s.status == "stopped")
+            break;
+
+        if(!sent && std.millis() - last_ping > WS_STREAM_PING_MS) {
+            writer.write(": ping\n\n");
+            last_ping = std.millis();
+        }
+
+        std.sleep(WS_STREAM_POLL_MS);
+    }
+
+    writer.end();
+}
+
 workspaces_api_register(server, cfg, api_token, registry = None) {
     if(!registry) {
         spec = "";
@@ -4020,16 +4398,19 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         path = node_api_get(body, "path");
         parent = node_api_get(body, "parent");
         description = node_api_get(body, "description");
+        nodes = std.is_json(body) && std.is_list(body.nodes) ? body.nodes : None;
 
-        res = ctx.store.create(name, path, parent, description);
+        if(ctx.group_workspaces && (!std.is_list(nodes) || !nodes.size()))
+            return node_api_err("Select at least one node to group", 400);
 
-        if(!res.ok)
-            return node_api_err(res.error, 400);
+        ws = ctx.create(name, path, parent, description, nodes);
 
-        ctx.ensure(res.workspace);
-        workspaces_get_scheduler(ctx, res.workspace.id);
+        if(!ws)
+            return node_api_err("could not create the workspace", 400);
 
-        return node_api_ok(res.workspace);
+        workspaces_get_scheduler(ctx, ws.id);
+
+        return node_api_ok(ctx.record(ws.id));
     });
 
     server.route("GET", "^/api/settings$", [ctx, token](req, writer) {
@@ -4159,7 +4540,9 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         title = node_api_get(body, "title");
         mode = node_api_get(body, "mode", "normal");
         prompt = node_api_get(body, "prompt");
-        role = node_api_get(body, "role", "adaptive");
+        role = node_api_get(body, "role", "");
+        if(!role)
+            role = ws_is_group_record(ctx.record(workspace_id)) ? WS_META_ROLE : "adaptive";
         reasoning_effort = node_api_get(body, "reasoning_effort", "medium");
         attachments = ws_body_attachments(body);
 
@@ -4448,7 +4831,9 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             return node_api_err("Missing 'goal'");
 
         name = node_api_get(body, "name");
-        role = node_api_get(body, "role", "adaptive");
+        role = node_api_get(body, "role", "");
+        if(!role)
+            role = ws_is_group_record(ctx.record(workspace_id)) ? WS_META_ROLE : "adaptive";
         mode = node_api_get(body, "mode", "normal");
 
         if(name.strip().empty())
@@ -4703,6 +5088,52 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         return node_api_ok(s);
     });
 
+    // GET /api/sessions/<id>/file?id=<file-id>: one file a session sent with
+    // send_file, read freshly from this node's workspace disk. The answer is JSON
+    // with the bytes base64 (`data`), because it travels over ShizoNet as text.
+    server.route("GET", "^/api/sessions/([0-9a-zA-Z_-]+)/file$", [ctx, token](req, writer) {
+        if(!node_api_authorized(req, token))
+            return node_api_err("Unauthorized", 401);
+
+        sid = std.string(req.matches[0]);
+        s = ctx.manager.get_session(sid);
+
+        if(!s)
+            return node_api_err("unknown session", 404);
+
+        file_id = node_api_get(req.query_params, "id");
+
+        if(!file_id)
+            file_id = node_api_get(req.query_params, "file");
+
+        rec = ws_session_file_find(s.files, file_id);
+
+        if(!rec)
+            return node_api_err("unknown file", 404);
+
+        wpath = ctx.manager.workspace_path(s.workspace_id);
+        full = ws_file_resolve_path(wpath, ws_str(rec.path, rec.name));
+
+        if(!full || !fileio.exists(full))
+            return node_api_err("file not found on this node: " + ws_str(rec.name), 404);
+
+        bytes = None;
+
+        try { bytes = fileio.read_file(full); } catch(e) { bytes = None; }
+
+        if(std.is_none(bytes))
+            return node_api_err("cannot read the file on this node", 500);
+
+        return node_api_ok([
+            session_id = sid,
+            id = rec.id,
+            name = rec.name,
+            bytes = bytes.size(),
+            content_type = ws_str(rec.content_type, ws_download_content_type(rec.name)),
+            data = std.base64_encode(bytes),
+        ]);
+    });
+
     server.route("POST", "^/api/sessions/([0-9a-zA-Z_-]+)/prompt$", [ctx, token](req, writer) {
         if(!node_api_authorized(req, token))
             return node_api_err("Unauthorized", 401);
@@ -4840,63 +5271,7 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
             return;
         }
 
-        sid = std.string(req.matches[0]);
-        s = ctx.manager.get_session(sid);
-
-        if(!s) {
-            writer.write_header(404, "application/json; charset=utf-8", node_api_headers());
-            writer.write(std.string([ok = json.bool(false), error = "Unknown session"]));
-            writer.end();
-            return;
-        }
-
-        if(!writer.write_header(200, "text/event-stream", node_api_headers([
-            "Content-Type" = "text/event-stream; charset=utf-8",
-            "Cache-Control" = "no-cache",
-            "Connection" = "keep-alive",
-            "X-Accel-Buffering" = "no",
-        ])))
-            return;
-
-        writer.write_sse(std.string([session_id = sid, status = "connected"]), "status");
-
-        last_seq = node_api_int(req.query_params, "since", 0);
-        last_ping = std.millis();
-
-        for(1) {
-            if(!writer.is_client_alive())
-                break;
-
-            s = ctx.manager.get_session(sid);
-
-            if(!s)
-                break;
-
-            events = ctx.manager.session_events(sid);
-            sent = false;
-
-            for(e : events) {
-                if(e.seq > last_seq) {
-                    last_seq = e.seq;
-                    payload = e.copy();
-                    payload.erase("type");
-                    writer.write_sse(payload.compact_string(), std.string(e.type));
-                    sent = true;
-                }
-            }
-
-            if(s.status == "done" || s.status == "failed" || s.status == "question" || s.status == "stopped")
-                break;
-
-            if(!sent && std.millis() - last_ping > WS_STREAM_PING_MS) {
-                writer.write(": ping\n\n");
-                last_ping = std.millis();
-            }
-
-            std.sleep(WS_STREAM_POLL_MS);
-        }
-
-        writer.end();
+        workspaces_stream_session(ctx, std.string(req.matches[0]), req, writer);
     });
 
     return registry;

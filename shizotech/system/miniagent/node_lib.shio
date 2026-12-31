@@ -25,6 +25,7 @@
 //  conversation of a piece of work lives in one place, its session.
 // ═════════════════════════════════════════════════════════════════════════════
 
+#include "node_request"
 #include "miniagent"
 #include "workspaces"
 #include "web_ui"
@@ -35,25 +36,6 @@
 #include "endpoint_config"
 #include "share"
 #include "goal_engine"
-
-NODE_REQUEST_POLL_MS = 100;
-
-// the result of one direct request, in the shape every front end reads:
-// [ok, reports = [[report, time, time_str]], error, taskid, workspace_id, state]
-node_request_result(ok, report, error = "", taskid = "", workspace_id = "", state = "") {
-    return [
-        ok = ok ? true : false,
-        error = std.string(error ?? ""),
-        taskid = std.string(taskid ?? ""),
-        workspace_id = std.string(workspace_id ?? ""),
-        state = std.string(state ?? ""),
-        reports = [[
-            report = std.string(report ?? ""),
-            time = std.millis(),
-            time_str = std.timestamp(),
-        ]],
-    ];
-}
 
 // Register a directory as a workspace (shz miniagent --init [dir], --workspace <dir>).
 // It does not load a model config, start ShizoNet, goals, the web UI or workers.
@@ -86,6 +68,8 @@ node_register_workspace(dir = "", name = "", store = None) {
     return store.create(label, path, "root", "Registered from the command line");
 }
 
+#include "all_nodes"
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Node — owns every Workspace, routes tasks, hosts ShizoNet and the API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -113,6 +97,7 @@ class Node {
     running = true;
     open_requests = [];     // session ids of the direct requests that run now
     gateway = None;         // GatewayRunner (gateway_config.shio), set by node.shio
+    all_nodes = None;       // AllNodesNode: the fixed ALL NODES node of this node
 
     __init__(cfg, worker_cfg_spec, max_workers = 1, name = "", description = "") {
         this.cfg = cfg;
@@ -138,6 +123,7 @@ class Node {
         this.running = true;
         this.open_requests = [];
         this.gateway = None;
+        this.all_nodes = None;
     }
 
     // ── workspaces ────────────────────────────────────────────────────────────
@@ -171,7 +157,21 @@ class Node {
         if(this.node_workspace)
             this.goals = this.node_workspace.scheduler;
 
+        this.ensure_all_nodes();
+
         return this.registry;
+    }
+
+    // The fixed ALL NODES node: its own registry for node-group workspaces,
+    // always first in the node list and serving its API through this node.
+    ensure_all_nodes() {
+        if(this.all_nodes)
+            return this.all_nodes;
+
+        this.all_nodes = AllNodesNode(this, this.cfg, this.worker_cfg_spec);
+        if(this.api_token)
+            this.all_nodes.ensure_api_table(this.api_token);
+        return this.all_nodes;
     }
 
     resolve_workspace(workspace_id) {
@@ -484,6 +484,10 @@ class Node {
         table.start();
 
         this.api_table = table;
+
+        if(this.all_nodes)
+            this.all_nodes.ensure_api_table(this.api_token);
+
         return table;
     }
 
@@ -587,6 +591,9 @@ class Node {
         this.api = ui.server;
         this.api_table = ui.server;
 
+        if(this.all_nodes)
+            this.all_nodes.ensure_api_table(this.api_token);
+
         return ui;
     }
 
@@ -605,6 +612,9 @@ class Node {
         endpoint_api_register(server, this, this.api_token);
         share_admin_register(server, this, this.api_token, server.server);
 
+        if(this.all_nodes)
+            this.all_nodes.ensure_api_table(this.api_token);
+
         this.api = server;
         this.api_table = server;
         return server;
@@ -618,6 +628,13 @@ class Node {
                 this.peers.stop();
             } catch(e) {}
             this.peers = None;
+        }
+
+        if(this.all_nodes) {
+            try {
+                this.all_nodes.stop();
+            } catch(e) {}
+            this.all_nodes = None;
         }
 
         if(this.registry) {

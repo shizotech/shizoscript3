@@ -1,0 +1,827 @@
+#include "SKILL"
+#include "../../../../includes/openai/simple_json.shio"
+
+// ============================================================================
+// desktop_zoom_blind_test.shio — blind specification tests for the desktop_zoom
+// extension of the Windows Computer Use skill.
+//
+// Written from the specification only: the implementation is never read and no
+// live desktop input is used.
+// ============================================================================
+
+passed = 0;
+failed = 0;
+
+check(name, condition, info = "")
+{
+	if(condition)
+	{
+		passed++;
+		std.print("PASSED ", name, "\n");
+	}
+	else
+	{
+		failed++;
+		std.print("FAILED ", name, "  -> ", std.string(info), "\n");
+	}
+}
+
+class stub_agent
+{
+	added_tools = [];
+	env = [];
+	calls = [];
+	model_config = [];
+
+	injected_image = None;
+	injected_kind = "";
+	injected_prompt = "";
+	injected_count = 0;
+
+	add_tool(name, description, params, callback)
+	{
+		calls[name] = [description = description, params = params, callback = callback];
+		added_tools[name] = [description = description];
+	}
+
+	inject_visual_prompt(image, kind, prompt)
+	{
+		injected_image = image;
+		injected_kind = kind;
+		injected_prompt = prompt;
+		injected_count++;
+	}
+}
+
+// ----------------------------------------------------------------------------
+// helpers
+// ----------------------------------------------------------------------------
+
+zoom_blind_deepseek_policy()
+{
+	return vision_policy_resolve([strategy = "deepseek_v41"], "");
+}
+
+zoom_blind_none_policy()
+{
+	return vision_policy_resolve([strategy = "none"], "");
+}
+
+zoom_blind_setup_full_view()
+{
+	reset_screenshot_state();
+	remember_screenshot_geometry(0, 0, 1920, 1080, 1764, 1008);
+}
+
+zoom_blind_setup_zoom_example()
+{
+	reset_screenshot_state();
+	remember_zoom_geometry(10, 20, 1000, 800, 100, 50, 600, 400, 300, 200);
+}
+
+zoom_blind_invalid_zoom(sx, sy, sw, sh, vx, vy, vw, vh, senw, senh)
+{
+	reset_screenshot_state();
+	remember_zoom_geometry(10, 20, 1000, 800, 100, 50, 600, 400, 300, 200);
+	remember_zoom_geometry(sx, sy, sw, sh, vx, vy, vw, vh, senw, senh);
+}
+
+zoom_blind_save_shot(w, h)
+{
+	p = get_screenshot();
+	d = fileio.file_dir(p);
+	if(!std.is_none(d) && !(d == ""))
+	{
+		fileio.mkdir(d);
+	}
+	b = bitmap.bitmap(w, h);
+	b.clear(12, 34, 56);
+	b.save(p);
+}
+
+zoom_blind_has_any(text, a, b)
+{
+	if(std.is_none(text))
+	{
+		return 0;
+	}
+	if(text.contains(a))
+	{
+		return 1;
+	}
+	if(text.contains(b))
+	{
+		return 1;
+	}
+	return 0;
+}
+
+zoom_blind_setup_320_shot()
+{
+	reset_screenshot_state();
+	remember_screenshot_geometry(100, 50, 320, 240, 320, 240);
+	zoom_blind_save_shot(320, 240);
+}
+
+zoom_blind_custom_plan(width, height, policy)
+{
+	return [
+		width = width + policy.offset_w,
+		height = height + 10,
+		tokens = 7,
+		resized = 1,
+		strategy = "desktop_zoom_blind_reported"
+	];
+}
+
+zoom_blind_zero_plan(width, height, policy)
+{
+	return [
+		width = 0,
+		height = 0,
+		tokens = 0,
+		resized = 1,
+		strategy = "desktop_zoom_blind_zero"
+	];
+}
+
+// ----------------------------------------------------------------------------
+// vision_policy_resolve — defaults, auto selection and overrides used by zoom
+// ----------------------------------------------------------------------------
+
+p = vision_policy_resolve([]);
+check("policy_resolve empty policy defaults strategy to none", p.strategy == "none", p);
+check("policy_resolve empty policy default patch_stride 42", p.patch_stride == 42, p.patch_stride);
+check("policy_resolve empty policy default max_image_tokens 1024", p.max_image_tokens == 1024, p.max_image_tokens);
+
+p = vision_policy_resolve([], "deepseek-flash");
+check("policy_resolve deepseek model name selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "my-DeepSeek-model");
+check("policy_resolve embedded deepseek model name selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "gpt-4o");
+check("policy_resolve non-deepseek model name selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "none"], "deepseek-flash");
+check("policy_resolve explicit none kept for deepseek model", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "deepseek_v41"], "gpt-4o");
+check("policy_resolve explicit deepseek_v41 kept for non-deepseek model", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([patch_stride = 21, max_image_tokens = 512], "");
+check("policy_resolve merges patch_stride override 21", p.patch_stride == 21, p.patch_stride);
+check("policy_resolve merges max_image_tokens override 512", p.max_image_tokens == 512, p.max_image_tokens);
+
+p = vision_policy_resolve([strategy = "zoom_blind_unknown_policy"], "deepseek");
+check("policy_resolve unknown strategy falls back to none", p.strategy == "none", p);
+
+// ----------------------------------------------------------------------------
+// reset_screenshot_state, remember_screenshot_geometry, remember_zoom_geometry
+// ----------------------------------------------------------------------------
+
+reset_screenshot_state();
+check("reset leaves last_image_ready false", !last_image_ready, last_image_ready);
+check("reset clears normalized_to_screen mapping", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+check("reset clears absolute_to_screen mapping", std.is_none(absolute_to_screen(882, 504)), absolute_to_screen(882, 504));
+check("reset clears zoom_region_rect mapping", std.is_none(zoom_region_rect(0, 0, 999, 999)), zoom_region_rect(0, 0, 999, 999));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+check("remember_screenshot_geometry marks last_image_ready true", last_image_ready, last_image_ready);
+check("remember_screenshot_geometry installs full-monitor screen and view globals",
+	last_screen_x == 100 && last_screen_y == 50 && last_screen_w == 1920 && last_screen_h == 1080 &&
+	last_view_x == 0 && last_view_y == 0 && last_view_w == 1920 && last_view_h == 1080 &&
+	last_sent_w == 1764 && last_sent_h == 1008,
+	[last_screen_x, last_screen_y, last_screen_w, last_screen_h, last_view_x, last_view_y, last_view_w, last_view_h, last_sent_w, last_sent_h]);
+
+r = normalized_to_screen(500, 500);
+check("remember_screenshot_geometry normalized (500,500) maps to [1061,591]", std.is_json(r) && r[0] == 1061 && r[1] == 591, r);
+r = normalized_to_screen(999, 999);
+check("remember_screenshot_geometry normalized (999,999) maps to [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+zoom_blind_setup_zoom_example();
+check("remember_zoom_geometry valid geometry marks last_image_ready true", last_image_ready, last_image_ready);
+check("remember_zoom_geometry stores screen, view and sent globals",
+	last_screen_x == 10 && last_screen_y == 20 && last_screen_w == 1000 && last_screen_h == 800 &&
+	last_view_x == 100 && last_view_y == 50 && last_view_w == 600 && last_view_h == 400 &&
+	last_sent_w == 300 && last_sent_h == 200,
+	[last_screen_x, last_screen_y, last_screen_w, last_screen_h, last_view_x, last_view_y, last_view_w, last_view_h, last_sent_w, last_sent_h]);
+
+r = normalized_to_screen(500, 500);
+check("zoom view normalized (500,500) maps to [410,270]", std.is_json(r) && r[0] == 410 && r[1] == 270, r);
+r = normalized_to_screen(999, 999);
+check("zoom view normalized (999,999) clamps to view bottom-right [709,469]", std.is_json(r) && r[0] == 709 && r[1] == 469, r);
+r = absolute_to_screen(150, 100);
+check("zoom view absolute (150,100) maps through sent dims to [410,270]", std.is_json(r) && r[0] == 410 && r[1] == 270, r);
+r = absolute_to_screen(5000, 5000);
+check("zoom view absolute (5000,5000) clamps to view bottom-right [709,469]", std.is_json(r) && r[0] == 709 && r[1] == 469, r);
+
+// boundary: view rectangle touching the monitor edges is valid
+reset_screenshot_state();
+remember_zoom_geometry(10, 20, 1000, 800, 400, 300, 600, 500, 300, 200);
+check("remember_zoom_geometry accepts view touching right and bottom monitor edges", last_image_ready, last_image_ready);
+r = normalized_to_screen(0, 0);
+check("edge-touching view normalized (0,0) maps to view origin [410,320]", std.is_json(r) && r[0] == 410 && r[1] == 320, r);
+r = normalized_to_screen(999, 999);
+check("edge-touching view normalized (999,999) maps to [1009,819]", std.is_json(r) && r[0] == 1009 && r[1] == 819, r);
+
+// invalid geometry: each of the conditions must make last_image_ready false and mappings None
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 950, 50, 100, 200, 300, 600);
+check("remember_zoom_geometry rejects view_x+view_w beyond screen_w",
+	!last_image_ready && std.is_none(normalized_to_screen(500, 500)) && std.is_none(absolute_to_screen(150, 100)),
+	[last_image_ready, normalized_to_screen(500, 500), absolute_to_screen(150, 100)]);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 700, 600, 200, 300, 600);
+check("remember_zoom_geometry rejects view_y+view_h beyond screen_h",
+	!last_image_ready && std.is_none(normalized_to_screen(500, 500)) && std.is_none(absolute_to_screen(150, 100)),
+	[last_image_ready, normalized_to_screen(500, 500), absolute_to_screen(150, 100)]);
+
+zoom_blind_invalid_zoom(10, 20, 0, 800, 100, 50, 600, 400, 300, 200);
+check("remember_zoom_geometry rejects zero screen_w", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 0, 100, 50, 600, 400, 300, 200);
+check("remember_zoom_geometry rejects zero screen_h", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, -1000, 800, 100, 50, 600, 400, 300, 200);
+check("remember_zoom_geometry rejects negative screen_w", !last_image_ready && std.is_none(absolute_to_screen(150, 100)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, -10, 50, 600, 400, 300, 200);
+check("remember_zoom_geometry rejects negative view_x", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, -10, 600, 400, 300, 200);
+check("remember_zoom_geometry rejects negative view_y", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, 0, 400, 300, 200);
+check("remember_zoom_geometry rejects zero view_w", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, 600, 0, 300, 200);
+check("remember_zoom_geometry rejects zero view_h", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, -600, 400, 300, 200);
+check("remember_zoom_geometry rejects negative view_w", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, 600, 400, 0, 200);
+check("remember_zoom_geometry rejects zero sent_w",
+	!last_image_ready && std.is_none(normalized_to_screen(500, 500)) && std.is_none(absolute_to_screen(150, 100)),
+	[last_image_ready, normalized_to_screen(500, 500), absolute_to_screen(150, 100)]);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, 600, 400, 300, 0);
+check("remember_zoom_geometry rejects zero sent_h",
+	!last_image_ready && std.is_none(normalized_to_screen(500, 500)) && std.is_none(absolute_to_screen(150, 100)),
+	[last_image_ready, normalized_to_screen(500, 500), absolute_to_screen(150, 100)]);
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 100, 50, 600, 400, -300, 200);
+check("remember_zoom_geometry rejects negative sent_w",
+	!last_image_ready && std.is_none(normalized_to_screen(500, 500)) && std.is_none(absolute_to_screen(150, 100)),
+	[last_image_ready, normalized_to_screen(500, 500), absolute_to_screen(150, 100)]);
+
+// invalid remember_screenshot_geometry
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 0, 1080, 1764, 1008);
+check("remember_screenshot_geometry rejects zero screen_w", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), last_image_ready);
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 0, 1008);
+check("remember_screenshot_geometry rejects zero sent_w", !last_image_ready && std.is_none(absolute_to_screen(882, 504)), last_image_ready);
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 0);
+check("remember_screenshot_geometry rejects zero sent_h", !last_image_ready && std.is_none(absolute_to_screen(882, 504)), last_image_ready);
+
+reset_screenshot_state();
+remember_screenshot_geometry(5, 6, 1, 1, 1, 1);
+check("remember_screenshot_geometry accepts 1x1 monitor geometry", last_image_ready, last_image_ready);
+r = normalized_to_screen(999, 999);
+check("1x1 monitor normalized (999,999) clamps to origin [5,6]", std.is_json(r) && r[0] == 5 && r[1] == 6, r);
+
+// ----------------------------------------------------------------------------
+// normalized_to_screen / absolute_to_screen clamping and rounding rules
+// ----------------------------------------------------------------------------
+
+zoom_blind_setup_zoom_example();
+r = normalized_to_screen(-100, 500);
+check("normalized_to_screen negative x clamps to 0 before mapping [110,270]", std.is_json(r) && r[0] == 110 && r[1] == 270, r);
+r = normalized_to_screen(500, -100);
+check("normalized_to_screen negative y clamps to 0 before mapping [410,70]", std.is_json(r) && r[0] == 410 && r[1] == 70, r);
+r = normalized_to_screen(1500, 500);
+check("normalized_to_screen x above 999 clamps to 999 before mapping [709,270]", std.is_json(r) && r[0] == 709 && r[1] == 270, r);
+r = normalized_to_screen(500, 1500);
+check("normalized_to_screen y above 999 clamps to 999 before mapping [410,469]", std.is_json(r) && r[0] == 410 && r[1] == 469, r);
+
+zoom_blind_setup_zoom_example();
+r = absolute_to_screen(-10, -10);
+check("absolute_to_screen negative pixels clamp to view origin [110,70]", std.is_json(r) && r[0] == 110 && r[1] == 70, r);
+r = absolute_to_screen(300, 200);
+check("absolute_to_screen exact sent corner clamps to view bottom-right [709,469]", std.is_json(r) && r[0] == 709 && r[1] == 469, r);
+r = absolute_to_screen(299, 199);
+check("absolute_to_screen last inside pixel maps to [708,468]", std.is_json(r) && r[0] == 708 && r[1] == 468, r);
+r = absolute_to_screen(0, 0);
+check("absolute_to_screen (0,0) maps to view origin [110,70]", std.is_json(r) && r[0] == 110 && r[1] == 70, r);
+
+// remember_screenshot_geometry after a zoom resets the view to the full monitor
+zoom_blind_setup_zoom_example();
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+check("remember_screenshot_geometry resets zoom view globals to full monitor",
+	last_view_x == 0 && last_view_y == 0 && last_view_w == 1920 && last_view_h == 1080 && last_image_ready,
+	[last_view_x, last_view_y, last_view_w, last_view_h, last_image_ready]);
+r = normalized_to_screen(999, 999);
+check("after reset from zoom full-monitor normalized (999,999) maps to [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+// ----------------------------------------------------------------------------
+// zoom_region_rect — missing inputs, full view, zoom view and modes
+// ----------------------------------------------------------------------------
+
+zoom_blind_setup_full_view();
+check("zoom_region_rect with omitted fourth argument returns None", std.is_none(zoom_region_rect(0, 0, 999)), zoom_region_rect(0, 0, 999));
+check("zoom_region_rect with None corner returns None", std.is_none(zoom_region_rect(None, 0, 999, 999)), zoom_region_rect(None, 0, 999, 999));
+
+reset_screenshot_state();
+check("zoom_region_rect without ready geometry returns None", std.is_none(zoom_region_rect(0, 0, 999, 999)), zoom_region_rect(0, 0, 999, 999));
+
+zoom_blind_invalid_zoom(10, 20, 1000, 800, 950, 50, 100, 200, 300, 600);
+check("zoom_region_rect returns None when remembered zoom geometry is invalid", std.is_none(zoom_region_rect(0, 0, 999, 999)), zoom_region_rect(0, 0, 999, 999));
+
+zoom_blind_setup_full_view();
+r = zoom_region_rect(0, 0, 999, 999);
+check("full view zoom_region_rect maps full monitor crop x y w h",
+	std.is_json(r) && r.x == 0 && r.y == 0 && r.w == 1920 && r.h == 1080, r);
+check("full view zoom_region_rect reports local offsets zero",
+	std.is_json(r) && r.has("local_x") && r.local_x == 0 && r.local_y == 0, r);
+check("full view zoom_region_rect reports normalized mode",
+	std.is_json(r) && r.has("mode") && r.mode == "normalized", r);
+check("full view zoom_region_rect re-normalizes full crop to 0..999 bounds",
+	std.is_json(r) && r.norm_x1 == 0 && r.norm_y1 == 0 && r.norm_x2 == 999 && r.norm_y2 == 999, r);
+
+zoom_blind_setup_zoom_example();
+r = zoom_region_rect(0, 0, 999, 999);
+check("zoomed view full-region rect maps to current view crop x y w h",
+	std.is_json(r) && r.x == 100 && r.y == 50 && r.w == 600 && r.h == 400 && r.local_x == 0 && r.local_y == 0, r);
+check("zoomed view full-region rect mode is normalized and norm bounds 0..999",
+	std.is_json(r) && r.mode == "normalized" && r.norm_x1 == 0 && r.norm_y1 == 0 && r.norm_x2 == 999 && r.norm_y2 == 999, r);
+
+r = zoom_region_rect(250, 250, 750, 750);
+check("zoomed view (250,250,750,750) maps crop x=250 y=150 w=300 h=200",
+	std.is_json(r) && r.x == 250 && r.y == 150 && r.w == 300 && r.h == 200, r);
+check("zoomed view (250,250,750,750) reports local offsets 150,100 and normalized mode",
+	std.is_json(r) && r.local_x == 150 && r.local_y == 100 && r.mode == "normalized", r);
+check("zoomed view (250,250,750,750) re-normalizes bounds to 250,250,749,749",
+	std.is_json(r) && r.norm_x1 == 250 && r.norm_y1 == 250 && r.norm_x2 == 749 && r.norm_y2 == 749, r);
+
+r = zoom_region_rect(150, 100, 1200, 800);
+check("zoomed view pixels rect (150,100,1200,800) maps x=400 y=250 w=300 h=200",
+	std.is_json(r) && r.x == 400 && r.y == 250 && r.w == 300 && r.h == 200, r);
+check("zoomed view pixels rect reports local offsets 300,200 and pixels mode",
+	std.is_json(r) && r.local_x == 300 && r.local_y == 200 && r.mode == "pixels", r);
+
+r = zoom_region_rect(500, 500, 500, 500);
+check("zoom_region_rect equal corners return None", std.is_none(r), r);
+
+r = zoom_region_rect(750, 750, 250, 250);
+check("zoom_region_rect reversed normalized corners are reordered",
+	std.is_json(r) && r.x == 250 && r.y == 150 && r.w == 300 && r.h == 200 && r.local_x == 150 && r.local_y == 100, r);
+check("zoom_region_rect reversed normalized corners report normalized mode and re-normalized bounds",
+	std.is_json(r) && r.mode == "normalized" && r.norm_x1 == 250 && r.norm_y1 == 250 && r.norm_x2 == 749 && r.norm_y2 == 749, r);
+
+r = zoom_region_rect(1, 0, 2, 999);
+check("zoom_region_rect corners collapsing to zero width after rounding return None", std.is_none(r), r);
+
+r = zoom_region_rect(0, 0, 999, 1);
+check("zoom_region_rect corners collapsing to zero height after rounding return None", std.is_none(r), r);
+
+// mode heuristic around the 0..999 boundary
+zoom_blind_setup_zoom_example();
+r = zoom_region_rect(0, 0, 999, 999);
+check("zoom_region_rect corner exactly 999 stays normalized mode", std.is_json(r) && r.mode == "normalized", r);
+
+r = zoom_region_rect(0, 0, 1000, 999);
+check("zoom_region_rect corner 1000 switches to pixels mode", std.is_json(r) && r.mode == "pixels", r);
+
+r = zoom_region_rect(-1, 0, 999, 999);
+check("zoom_region_rect corner -1 switches to pixels mode", std.is_json(r) && r.mode == "pixels", r);
+
+r = zoom_region_rect(0, 0, 999, 1000);
+check("zoom_region_rect y corner 1000 switches to pixels mode", std.is_json(r) && r.mode == "pixels", r);
+
+r = zoom_region_rect(0, -1, 999, 999);
+check("zoom_region_rect y corner -1 switches to pixels mode", std.is_json(r) && r.mode == "pixels", r);
+
+r = zoom_region_rect(-1, 0, 999, 1);
+check("pixels mode maps all four corners and clamps negative x to 0",
+	std.is_json(r) && r.mode == "pixels" && r.local_x == 0 && r.local_y == 0 && r.w == 600 && r.h == 2, r);
+
+r = zoom_region_rect(1200, 800, 150, 100);
+check("reversed pixels rect reorders corners to x=400 y=250 w=300 h=200",
+	std.is_json(r) && r.x == 400 && r.y == 250 && r.w == 300 && r.h == 200 && r.mode == "pixels", r);
+
+// ----------------------------------------------------------------------------
+// vision_zoom_plan — token budget, enlargement, strategy interchangeability
+// ----------------------------------------------------------------------------
+
+p = zoom_blind_deepseek_policy();
+
+r = vision_zoom_plan(300, 225, p);
+check("zoom_plan deepseek 300x225 is 1512x1176 with 1008 tokens, raw 300x225, resized deepseek_v41",
+	std.is_json(r) && r.raw_w == 300 && r.raw_h == 225 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 1008 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(320, 240, p);
+check("zoom_plan deepseek 320x240 is 1512x1176 with 1008 tokens, raw 320x240, resized deepseek_v41",
+	std.is_json(r) && r.raw_w == 320 && r.raw_h == 240 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 1008 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(10, 10, p);
+check("zoom_plan deepseek 10x10 caps scale at 16 to 168x168 with 16 tokens",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 168 && r.height == 168 &&
+	r.tokens == 16 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(1, 1, p);
+check("zoom_plan deepseek 1x1 yields minimum one-stride 42x42 crop with 1 token",
+	std.is_json(r) && r.raw_w == 1 && r.raw_h == 1 && r.width == 42 && r.height == 42 &&
+	r.tokens == 1 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(1920, 1080, p);
+check("zoom_plan deepseek 1920x1080 over budget applies screenshot strategy to 1764x1008",
+	std.is_json(r) && r.raw_w == 1920 && r.raw_h == 1080 && r.width == 1764 && r.height == 1008 &&
+	r.tokens == 1008 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(1344, 1344, p);
+check("zoom_plan deepseek exact token-budget 1344x1344 stays 1344x1344 with 1024 tokens not resized",
+	std.is_json(r) && r.raw_w == 1344 && r.raw_h == 1344 && r.width == 1344 && r.height == 1344 &&
+	r.tokens == 1024 && r.strategy == "deepseek_v41" && r.resized == 0, r);
+
+r = vision_zoom_plan(1345, 1344, p);
+check("zoom_plan deepseek just over budget 1345x1344 snaps back to 1344x1344 with 1024 tokens resized",
+	std.is_json(r) && r.raw_w == 1345 && r.raw_h == 1344 && r.width == 1344 && r.height == 1344 &&
+	r.tokens == 1024 && r.strategy == "deepseek_v41" && r.resized == 1, r);
+
+r = vision_zoom_plan(1512, 1176, p);
+check("zoom_plan deepseek already-target-sized 1512x1176 stays 1512x1176 with 1008 tokens not resized",
+	std.is_json(r) && r.raw_w == 1512 && r.raw_h == 1176 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 1008 && r.strategy == "deepseek_v41" && r.resized == 0, r);
+
+// raw dimension clamping and int conversion
+r = vision_zoom_plan(0, 0, zoom_blind_none_policy());
+check("zoom_plan clamps raw dimensions zero to 1x1 and yields one-stride 42x42",
+	std.is_json(r) && r.raw_w == 1 && r.raw_h == 1 && r.width == 42 && r.height == 42 &&
+	r.tokens == 0 && r.strategy == "none" && r.resized == 1, r);
+
+r = vision_zoom_plan(-10, -20, zoom_blind_none_policy());
+check("zoom_plan clamps negative raw dimensions to 1x1",
+	std.is_json(r) && r.raw_w == 1 && r.raw_h == 1 && r.width == 42 && r.height == 42, r);
+
+r = vision_zoom_plan(300.9, 225.8, zoom_blind_none_policy());
+check("zoom_plan truncates non-integer dimensions to int raw 300x225 and enlarges to 1512x1176",
+	std.is_json(r) && r.raw_w == 300 && r.raw_h == 225 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 0 && r.strategy == "none" && r.resized == 1, r);
+
+// none policy: fitting crop is enlarged, over-budget crop stays raw
+r = vision_zoom_plan(300, 225, zoom_blind_none_policy());
+check("zoom_plan none fitting 300x225 still receives enlarged 1512x1176 with tokens 0 and none strategy",
+	std.is_json(r) && r.raw_w == 300 && r.raw_h == 225 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 0 && r.strategy == "none" && r.resized == 1, r);
+
+r = vision_zoom_plan(1920, 1080, zoom_blind_none_policy());
+check("zoom_plan none over-budget 1920x1080 stays raw 1920x1080, tokens 0, not resized",
+	std.is_json(r) && r.raw_w == 1920 && r.raw_h == 1080 && r.width == 1920 && r.height == 1080 &&
+	r.tokens == 0 && r.strategy == "none" && r.resized == 0, r);
+
+// scale caps at 8192 / max(raw_w, raw_h)
+r = vision_zoom_plan(600, 10, zoom_blind_none_policy());
+check("zoom_plan caps the enlarged width at the 8192-pixel side limit to 8190x126",
+	std.is_json(r) && r.width == 8190 && r.height == 126 && r.width <= 8192 && r.resized == 1, r);
+
+// token decrement: ties decrement width
+p = vision_policy_resolve([strategy = "none", patch_stride = 42, max_image_tokens = 1000], "");
+r = vision_zoom_plan(300, 300, p);
+check("zoom_plan decrements the width side first on a token-count tie to 1302x1344",
+	std.is_json(r) && r.width == 1302 && r.height == 1344 && r.tokens == 0 && r.strategy == "none", r);
+
+// decrement loop never drops below one stride
+p = vision_policy_resolve([strategy = "none", patch_stride = 42, max_image_tokens = 1], "");
+r = vision_zoom_plan(10, 80, p);
+check("zoom_plan token decrement never drops a dimension below one stride 42x42",
+	std.is_json(r) && r.width == 42 && r.height == 42, r);
+
+// custom patch_stride and max_image_tokens are honoured
+p = vision_policy_resolve([strategy = "none", patch_stride = 32, max_image_tokens = 1024], "");
+r = vision_zoom_plan(100, 100, p);
+check("zoom_plan honours custom patch_stride 32 and max_image_tokens 1024 for 100x100 to 1024x1024",
+	std.is_json(r) && r.raw_w == 100 && r.raw_h == 100 && r.width == 1024 && r.height == 1024 &&
+	r.tokens == 0 && r.strategy == "none", r);
+
+// patch_stride and max_image_tokens below 1 or missing fall back to 42 and 1024
+p = vision_policy_resolve([strategy = "none", patch_stride = 0], "");
+r = vision_zoom_plan(600, 600, p);
+check("zoom_plan patch_stride 0 falls back to 42 giving 1344x1344",
+	std.is_json(r) && r.width == 1344 && r.height == 1344, r);
+
+p = vision_policy_resolve([strategy = "none", patch_stride = -7], "");
+r = vision_zoom_plan(600, 600, p);
+check("zoom_plan negative patch_stride falls back to 42 giving 1344x1344",
+	std.is_json(r) && r.width == 1344 && r.height == 1344, r);
+
+p = vision_policy_resolve([strategy = "none", max_image_tokens = 0], "");
+r = vision_zoom_plan(600, 600, p);
+check("zoom_plan max_image_tokens 0 falls back to 1024 giving 1344x1344",
+	std.is_json(r) && r.width == 1344 && r.height == 1344, r);
+
+p = vision_policy_resolve([strategy = "none", max_image_tokens = -25], "");
+r = vision_zoom_plan(600, 600, p);
+check("zoom_plan negative max_image_tokens falls back to 1024 giving 1344x1344",
+	std.is_json(r) && r.width == 1344 && r.height == 1344, r);
+
+r = vision_zoom_plan(10, 10, [strategy = "none"]);
+check("zoom_plan policy missing geometry keys defaults to 42 stride and 1024 tokens",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 168 && r.height == 168 &&
+	r.tokens == 0 && r.strategy == "none" && r.resized == 1, r);
+
+// exact budget with small tokens
+p = vision_policy_resolve([strategy = "none", patch_stride = 42, max_image_tokens = 4], "");
+r = vision_zoom_plan(42, 168, p);
+check("zoom_plan exact small budget 42x168 stays 42x168 with none tokens 0 not resized",
+	std.is_json(r) && r.width == 42 && r.height == 168 && r.tokens == 0 && r.strategy == "none" && r.resized == 0, r);
+
+// custom registered strategy is applied to the target dimensions and over-budget raw crop
+vision_strategy_register("desktop_zoom_blind_custom_strategy", zoom_blind_custom_plan);
+p = vision_policy_resolve([strategy = "desktop_zoom_blind_custom_strategy", patch_stride = 42, max_image_tokens = 1024, offset_w = 10], "");
+r = vision_zoom_plan(10, 10, p);
+check("zoom_plan custom registered strategy is applied to fitting target 168x168 -> 178x178 reported tokens",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 178 && r.height == 178 &&
+	r.tokens == 7 && r.strategy == "desktop_zoom_blind_reported" && r.resized == 1, r);
+
+r = vision_zoom_plan(1920, 1080, p);
+check("zoom_plan custom registered strategy is applied to over-budget raw 1920x1080 -> 1930x1090 reported",
+	std.is_json(r) && r.raw_w == 1920 && r.raw_h == 1080 && r.width == 1930 && r.height == 1090 &&
+	r.tokens == 7 && r.strategy == "desktop_zoom_blind_reported" && r.resized == 1, r);
+
+// ----------------------------------------------------------------------------
+// vision_zoom_preprocess_bitmap — plan applied in place, metadata fields
+// ----------------------------------------------------------------------------
+
+bmp = bitmap.bitmap(320, 240);
+bmp.clear(200, 100, 50);
+r = vision_zoom_preprocess_bitmap(bmp, zoom_blind_deepseek_policy());
+check("zoom_preprocess_bitmap 320x240 deepseek reports raw 320x240, 1512x1176, 1008 tokens, resized deepseek_v41",
+	std.is_json(r) && r.raw_w == 320 && r.raw_h == 240 && r.width == 1512 && r.height == 1176 &&
+	r.tokens == 1008 && r.resized == 1 && r.strategy == "deepseek_v41", r);
+check("zoom_preprocess_bitmap 320x240 deepseek mutates bitmap to 1512x1176",
+	bmp.width() == 1512 && bmp.height() == 1176, [bmp.width(), bmp.height()]);
+
+bmp = bitmap.bitmap(10, 10);
+bmp.clear(0, 255, 0);
+r = vision_zoom_preprocess_bitmap(bmp, zoom_blind_deepseek_policy());
+check("zoom_preprocess_bitmap 10x10 deepseek reports 168x168 with 16 tokens, resized deepseek_v41",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 168 && r.height == 168 &&
+	r.tokens == 16 && r.resized == 1 && r.strategy == "deepseek_v41", r);
+check("zoom_preprocess_bitmap 10x10 deepseek mutates bitmap to 168x168",
+	bmp.width() == 168 && bmp.height() == 168, [bmp.width(), bmp.height()]);
+
+bmp = bitmap.bitmap(10, 10);
+bmp.clear(0, 0, 255);
+r = vision_zoom_preprocess_bitmap(bmp, zoom_blind_none_policy());
+check("zoom_preprocess_bitmap 10x10 none still enlarges to 168x168 with tokens 0 and strategy none",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 168 && r.height == 168 &&
+	r.tokens == 0 && r.resized == 1 && r.strategy == "none", r);
+check("zoom_preprocess_bitmap 10x10 none mutates bitmap to 168x168",
+	bmp.width() == 168 && bmp.height() == 168, [bmp.width(), bmp.height()]);
+
+bmp = bitmap.bitmap(320, 240);
+bmp.clear(50, 100, 150);
+p = vision_policy_resolve([strategy = "none", patch_stride = 42, max_image_tokens = 4], "");
+r = vision_zoom_preprocess_bitmap(bmp, p);
+check("zoom_preprocess_bitmap none over-budget 320x240 stays raw 320x240, tokens 0, not resized",
+	std.is_json(r) && r.raw_w == 320 && r.raw_h == 240 && r.width == 320 && r.height == 240 &&
+	r.tokens == 0 && r.resized == 0 && r.strategy == "none", r);
+check("zoom_preprocess_bitmap none over-budget leaves bitmap 320x240",
+	bmp.width() == 320 && bmp.height() == 240, [bmp.width(), bmp.height()]);
+
+bmp = bitmap.bitmap(10, 10);
+bmp.clear(1, 2, 3);
+p = vision_policy_resolve([strategy = "desktop_zoom_blind_custom_strategy", patch_stride = 42, max_image_tokens = 1024, offset_w = 10], "");
+r = vision_zoom_preprocess_bitmap(bmp, p);
+check("zoom_preprocess_bitmap custom strategy resizes bitmap to reported 178x178 with tokens 7",
+	std.is_json(r) && r.raw_w == 10 && r.raw_h == 10 && r.width == 178 && r.height == 178 &&
+	r.tokens == 7 && r.resized == 1 && r.strategy == "desktop_zoom_blind_reported", r);
+check("zoom_preprocess_bitmap custom strategy mutates bitmap to 178x178",
+	bmp.width() == 178 && bmp.height() == 178, [bmp.width(), bmp.height()]);
+
+bmp = bitmap.bitmap(10, 10);
+bmp.clear(4, 5, 6);
+vision_strategy_register("desktop_zoom_blind_zero_strategy", zoom_blind_zero_plan);
+p = vision_policy_resolve([strategy = "desktop_zoom_blind_zero_strategy", patch_stride = 42, max_image_tokens = 1024], "");
+r = vision_zoom_preprocess_bitmap(bmp, p);
+check("zoom_preprocess_bitmap returns None when planned final dimensions are below 1", std.is_none(r), r);
+
+// ----------------------------------------------------------------------------
+// add_tools and simple_json — desktop_zoom schema
+// ----------------------------------------------------------------------------
+
+managed schema_agt = stub_agent();
+add_tools(schema_agt);
+check("add_tools registers exactly three tools", schema_agt.added_tools.size() == 3, schema_agt.added_tools.size());
+check("add_tools registers desktop_state", schema_agt.calls.has("desktop_state"), schema_agt.added_tools);
+check("add_tools registers desktop_zoom", schema_agt.calls.has("desktop_zoom"), schema_agt.added_tools);
+check("add_tools registers computer_action", schema_agt.calls.has("computer_action"), schema_agt.added_tools);
+
+dzp = schema_agt.calls.desktop_zoom.params;
+check("desktop_zoom raw params descriptor has exactly five entries with additionalProperties false",
+	std.is_json(dzp) && dzp.size() == 5 && dzp.has("additionalProperties") && dzp.additionalProperties == false, dzp);
+check("desktop_zoom raw params descriptor requires x1 as &int(0,999)", std.is_json(dzp) && dzp.has("x1") && dzp.x1.starts("&int(0,999)"), dzp);
+check("desktop_zoom raw params descriptor requires y1 as &int(0,999)", std.is_json(dzp) && dzp.has("y1") && dzp.y1.starts("&int(0,999)"), dzp);
+check("desktop_zoom raw params descriptor requires x2 as &int(0,999)", std.is_json(dzp) && dzp.has("x2") && dzp.x2.starts("&int(0,999)"), dzp);
+check("desktop_zoom raw params descriptor requires y2 as &int(0,999)", std.is_json(dzp) && dzp.has("y2") && dzp.y2.starts("&int(0,999)"), dzp);
+
+sj = simple_json(dzp);
+check("simple_json desktop_zoom schema is type object", std.is_json(sj) && sj.has("type") && sj.type == "object", sj);
+check("simple_json desktop_zoom schema sets additionalProperties false", std.is_json(sj) && sj.has("additionalProperties") && !sj.additionalProperties, sj);
+check("simple_json desktop_zoom required is exactly ordered list x1,y1,x2,y2",
+	std.is_json(sj) && sj.has("required") && std.is_json(sj.required) && sj.required.size() == 4 &&
+	sj.required[0] == "x1" && sj.required[1] == "y1" && sj.required[2] == "x2" && sj.required[3] == "y2", sj);
+check("simple_json desktop_zoom properties has exactly four corner entries",
+	std.is_json(sj) && sj.has("properties") && std.is_json(sj.properties) && sj.properties.size() == 4 &&
+	sj.properties.has("x1") && sj.properties.has("y1") && sj.properties.has("x2") && sj.properties.has("y2"), sj);
+
+check("simple_json desktop_zoom x1 is integer minimum 0 maximum 999",
+	std.is_json(sj) && std.is_json(sj.properties.x1) && sj.properties.x1.type == "integer" &&
+	sj.properties.x1.minimum == 0 && sj.properties.x1.maximum == 999, sj.properties.x1);
+check("simple_json desktop_zoom y1 is integer minimum 0 maximum 999",
+	std.is_json(sj) && std.is_json(sj.properties.y1) && sj.properties.y1.type == "integer" &&
+	sj.properties.y1.minimum == 0 && sj.properties.y1.maximum == 999, sj.properties.y1);
+check("simple_json desktop_zoom x2 is integer minimum 0 maximum 999",
+	std.is_json(sj) && std.is_json(sj.properties.x2) && sj.properties.x2.type == "integer" &&
+	sj.properties.x2.minimum == 0 && sj.properties.x2.maximum == 999, sj.properties.x2);
+check("simple_json desktop_zoom y2 is integer minimum 0 maximum 999",
+	std.is_json(sj) && std.is_json(sj.properties.y2) && sj.properties.y2.type == "integer" &&
+	sj.properties.y2.minimum == 0 && sj.properties.y2.maximum == 999, sj.properties.y2);
+
+// ----------------------------------------------------------------------------
+// prepare_desktop_zoom — validation failures
+// ----------------------------------------------------------------------------
+
+managed zoom_agt = stub_agent();
+zoom_agt.model_config = [name = "deepseek-flash", vision = []];
+
+reset_screenshot_state();
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 200, x2 = 800, y2 = 800]);
+check("prepare before any screenshot fails with ok false", std.is_json(r) && !r.ok, r);
+check("prepare before any screenshot error mentions No screenshot",
+	std.is_json(r) && r.has("error") && r.error.contains("No screenshot"), r);
+check("prepare before any screenshot includes a hint", std.is_json(r) && r.has("hint"), r);
+check("prepare before any screenshot returns no image", std.is_json(r) && !r.has("image"), r);
+
+zoom_blind_setup_320_shot();
+r = prepare_desktop_zoom(zoom_agt, [y1 = 200, x2 = 800, y2 = 800]);
+check("prepare missing x1 fails with error mentioning requires x1",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("requires x1"), r);
+check("prepare missing x1 error names all four corners",
+	std.is_json(r) && r.has("error") && r.error.contains("x1") && r.error.contains("y1") &&
+	r.error.contains("x2") && r.error.contains("y2"), r);
+
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, x2 = 800, y2 = 800]);
+check("prepare missing y1 fails with error mentioning requires x1",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("requires x1"), r);
+
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 200, y2 = 800]);
+check("prepare missing x2 fails with error mentioning requires x1",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("requires x1"), r);
+
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 200, x2 = 800]);
+check("prepare missing y2 fails with error mentioning requires x1",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("requires x1"), r);
+
+zoom_blind_setup_320_shot();
+r = prepare_desktop_zoom(zoom_agt, [x1 = 500, y1 = 200, x2 = 500, y2 = 800]);
+check("prepare zero-width rectangle fails with Cannot map the zoom rectangle",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("Cannot map the zoom rectangle."), r);
+
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 500, x2 = 800, y2 = 500]);
+check("prepare zero-height rectangle fails with Cannot map the zoom rectangle",
+	std.is_json(r) && !r.ok && r.has("error") && r.error.contains("Cannot map the zoom rectangle."), r);
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 320, 240, 320, 240);
+zoom_blind_save_shot(300, 200);
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 200, x2 = 800, y2 = 800]);
+check("prepare screenshot dimensions mismatch fails with ok false",
+	std.is_json(r) && !r.ok, r);
+check("prepare screenshot dimensions mismatch error mentions screenshot",
+	std.is_json(r) && r.has("error") && zoom_blind_has_any(r.error, "screenshot", "Screenshot"), r);
+
+// ----------------------------------------------------------------------------
+// prepare_desktop_zoom — DeepSeek success path, state and follow-up mapping
+// ----------------------------------------------------------------------------
+
+zoom_blind_setup_320_shot();
+r = prepare_desktop_zoom(zoom_agt, [x1 = 200, y1 = 200, x2 = 800, y2 = 800]);
+check("prepare deepseek 320x240 crop succeeds with ok true",
+	std.is_json(r) && r.ok, r);
+check("prepare deepseek crop reports crop x=64 y=48 w=192 h=144",
+	std.is_json(r) && r.crop_x == 64 && r.crop_y == 48 && r.crop_w == 192 && r.crop_h == 144, r);
+check("prepare deepseek crop reports sent width=1512 height=1176 tokens=1008 strategy deepseek_v41",
+	std.is_json(r) && r.width == 1512 && r.height == 1176 && r.tokens == 1008 && r.strategy == "deepseek_v41" && r.resized, r);
+check("prepare deepseek crop reports jpeg image type and non-empty binary image",
+	std.is_json(r) && r.image_type == "jpeg" && r.has("image") && !std.is_none(r.image) && std.len(r.image) > 0, r);
+check("prepare deepseek crop reports normalized mode and re-normalized bounds",
+	std.is_json(r) && r.mode == "normalized" && r.norm_x1 == 200 && r.norm_y1 == 200 && r.norm_x2 == 799 && r.norm_y2 == 799, r);
+check("prepare deepseek crop updates last_image_ready true and zoom view globals",
+	last_image_ready && last_view_x == 64 && last_view_y == 48 && last_view_w == 192 && last_view_h == 144,
+	[last_image_ready, last_view_x, last_view_y, last_view_w, last_view_h]);
+check("prepare deepseek crop keeps recorded monitor screen geometry 100,50,320,240",
+	last_screen_x == 100 && last_screen_y == 50 && last_screen_w == 320 && last_screen_h == 240,
+	[last_screen_x, last_screen_y, last_screen_w, last_screen_h]);
+check("prepare deepseek crop updates sent globals, visual tokens 1008 and vision strategy deepseek_v41",
+	last_sent_w == 1512 && last_sent_h == 1176 && last_visual_tokens == 1008 && last_vision_strategy == "deepseek_v41",
+	[last_sent_w, last_sent_h, last_visual_tokens, last_vision_strategy]);
+
+r = normalized_to_screen(500, 500);
+check("after zoom crop normalized (500,500) maps inside crop to screen [260,170]", std.is_json(r) && r[0] == 260 && r[1] == 170, r);
+
+r = zoom_region_rect(0, 0, 999, 999);
+check("after zoom crop zoom_region_rect full corners returns crop x=64 y=48 w=192 h=144",
+	std.is_json(r) && r.x == 64 && r.y == 48 && r.w == 192 && r.h == 144 && r.local_x == 0 && r.local_y == 0 && r.mode == "normalized", r);
+
+remember_screenshot_geometry(100, 50, 320, 240, 320, 240);
+check("remember_screenshot_geometry after zoom resets view globals to full 320x240 monitor",
+	last_view_x == 0 && last_view_y == 0 && last_view_w == 320 && last_view_h == 240 && last_image_ready,
+	[last_view_x, last_view_y, last_view_w, last_view_h, last_image_ready]);
+r = normalized_to_screen(999, 999);
+check("after full-monitor reset normalized (999,999) maps to [419,289]", std.is_json(r) && r[0] == 419 && r[1] == 289, r);
+
+// ----------------------------------------------------------------------------
+// prepare_desktop_zoom — policy ownership (none fitting, none over-budget)
+// ----------------------------------------------------------------------------
+
+zoom_blind_setup_320_shot();
+managed zoom_none_agt = stub_agent();
+zoom_none_agt.model_config = [name = "gpt-4o", vision = []];
+r = prepare_desktop_zoom(zoom_none_agt, [x1 = 200, y1 = 200, x2 = 400, y2 = 400]);
+check("prepare non-deepseek model uses none policy and enlarges fitting 64x48 crop to 1008x756",
+	std.is_json(r) && r.ok && r.crop_x == 64 && r.crop_y == 48 && r.crop_w == 64 && r.crop_h == 48 &&
+	r.width == 1008 && r.height == 756 && r.tokens == 0 && r.strategy == "none", r);
+check("prepare none fitting crop updates sent 1008x756, visual tokens 0 and strategy none",
+	last_sent_w == 1008 && last_sent_h == 756 && last_visual_tokens == 0 && last_vision_strategy == "none" &&
+	last_view_x == 64 && last_view_y == 48 && last_view_w == 64 && last_view_h == 48,
+	[last_sent_w, last_sent_h, last_visual_tokens, last_vision_strategy, last_view_x, last_view_y, last_view_w, last_view_h]);
+
+zoom_blind_setup_320_shot();
+managed zoom_budget_agt = stub_agent();
+zoom_budget_agt.model_config = [name = "gpt-4o", vision = [strategy = "none", patch_stride = 42, max_image_tokens = 4]];
+r = prepare_desktop_zoom(zoom_budget_agt, [x1 = 0, y1 = 0, x2 = 999, y2 = 999]);
+check("prepare none over-budget crop keeps raw 320x240, tokens 0, strategy none, not resized",
+	std.is_json(r) && r.ok && r.crop_x == 0 && r.crop_y == 0 && r.crop_w == 320 && r.crop_h == 240 &&
+	r.width == 320 && r.height == 240 && r.tokens == 0 && r.strategy == "none" && !r.resized &&
+	r.mode == "normalized", r);
+check("prepare none over-budget crop updates zoom view to full monitor and sent 320x240",
+	last_view_x == 0 && last_view_y == 0 && last_view_w == 320 && last_view_h == 240 &&
+	last_sent_w == 320 && last_sent_h == 240 && last_visual_tokens == 0 && last_vision_strategy == "none",
+	[last_view_x, last_view_y, last_view_w, last_view_h, last_sent_w, last_sent_h, last_visual_tokens, last_vision_strategy]);
+
+// ----------------------------------------------------------------------------
+// desktop_zoom tool callback — injection and returned text
+// ----------------------------------------------------------------------------
+
+zoom_blind_setup_320_shot();
+managed callback_agt = stub_agent();
+callback_agt.model_config = [name = "deepseek-flash", vision = []];
+add_tools(callback_agt);
+cb = callback_agt.calls.desktop_zoom.callback;
+text = cb(callback_agt, [x1 = 200, y1 = 200, x2 = 800, y2 = 800]);
+check("desktop_zoom callback injects exactly one visual prompt", callback_agt.injected_count == 1, callback_agt.injected_count);
+check("desktop_zoom callback injects image with jpeg type",
+	callback_agt.injected_kind == "jpeg" && !std.is_none(callback_agt.injected_image) && std.len(callback_agt.injected_image) > 0,
+	[callback_agt.injected_kind, std.len(callback_agt.injected_image)]);
+check("desktop_zoom callback returned text mentions zoom source crop 192x144 physical",
+	!std.is_none(text) && text.contains("Zoom: source crop 192x144 physical"), text);
+check("desktop_zoom callback returned text mentions sent dimensions, tokens, strategy and mode",
+	!std.is_none(text) && text.contains("1512") && text.contains("1176") && text.contains("1008") &&
+	text.contains("deepseek_v41") && text.contains("normalized"), text);
+check("desktop_zoom callback injected prompt mentions zoomed crop",
+	!std.is_none(callback_agt.injected_prompt) &&
+	zoom_blind_has_any(callback_agt.injected_prompt, "zoom", "Zoom") &&
+	zoom_blind_has_any(callback_agt.injected_prompt, "crop", "Crop"),
+	callback_agt.injected_prompt);
+check("desktop_zoom callback injected prompt mentions computer_action coordinates refer to zoomed crop",
+	!std.is_none(callback_agt.injected_prompt) &&
+	callback_agt.injected_prompt.contains("computer_action") &&
+	zoom_blind_has_any(callback_agt.injected_prompt, "coordinates", "Coordinates"),
+	callback_agt.injected_prompt);
+check("desktop_zoom callback injected prompt mentions desktop_state returns to full desktop",
+	!std.is_none(callback_agt.injected_prompt) &&
+	callback_agt.injected_prompt.contains("desktop_state") &&
+	zoom_blind_has_any(callback_agt.injected_prompt, "full desktop", "full monitor"),
+	callback_agt.injected_prompt);
+
+// ----------------------------------------------------------------------------
+
+std.print("\nDESKTOP ZOOM BLIND TEST: ", passed, " passed, ", failed, " failed\n");
+
+if(failed)
+{
+	std.runtime_error("desktop zoom blind test failed: " + failed + " check(s)");
+	std.exitprocess(1);
+}
+else
+{
+	std.print("PASSED\n");
+}

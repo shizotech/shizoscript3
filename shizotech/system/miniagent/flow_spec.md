@@ -9,6 +9,7 @@ reaches the owner.
 
 ```text
 std.user_path()/miniagent/           (--data-dir <dir> moves this root)
+  all_nodes/                         ALL NODES registry root + internal storage of node-group workspaces
   node/                              the Node's own workspace ("General", id "node")
     .agentspace/                     node-level goals, preferences, ledger
     .megamind/sessions/<sid>/        its sessions: session.json, chat.json, chat.json.result.json
@@ -97,8 +98,9 @@ scheduler immediately.
       to the next `get_goals` call;
    - registers `get_goals`, `create_goal`, `create_recurring_goal`, `update_goal`,
      `set_goal_status`, `run_goal_now`, `create_workspace_task`, `goal_finish`;
-   - registers the architecture board at `workspace + "/.megamind/architecture"`;
-   - emits one JSON object per stdout line: `ready`, `delta`, `stats`, `done`, `error`, `warning`.
+   - registers the architecture board at `workspace + "/.megamind/architecture"` (only for worker roles; the `meta` role of an ALL NODES group has no architecture tools);
+    - for the `meta` role attaches `MetaBridge` (`agent.env.meta`): orchestrator tools write `meta_call` protocol lines on stdout and wait for `meta_result` lines on stdin; `SessionManager.pump()` forwards them to `AllNodesNode.meta_call` (`workspaces.shio`, `workspace_spec.md`);
+    - emits one JSON object per stdout line: `ready`, `delta`, `stats`, `done`, `error`, `warning`, plus `meta_call` for the meta role.
    - emits `file` and `notify` protocol lines from the local `share_file` / `notify_user` hub.
 9. The registry `SessionManager.pump()` thread reads those lines and updates `session.json`,
    pushes SSE events, calls the workspace `GoalScheduler` finished listener and the Node's

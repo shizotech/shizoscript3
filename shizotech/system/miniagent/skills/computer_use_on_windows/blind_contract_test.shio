@@ -1,0 +1,678 @@
+#include "SKILL"
+
+// ============================================================================
+// blind_contract_test.shio — blind contract tests for the DeepSeek Computer Use
+// vision/coordinate schema.
+//
+// Written from the specification only: no live desktop input is used.
+// ============================================================================
+
+passed = 0;
+failed = 0;
+
+check(name, condition, info = "")
+{
+	if(condition)
+	{
+		passed++;
+		std.print("PASSED ", name, "\n");
+	}
+	else
+	{
+		failed++;
+		std.print("FAILED ", name, "  -> ", std.string(info), "\n");
+	}
+}
+
+class stub_agent
+{
+	added_tools = [];
+	env = [];
+	calls = [];
+	model_config = [];
+
+	add_tool(name, description, params, callback)
+	{
+		calls[name] = [description = description, params = params, callback = callback];
+		added_tools[name] = [description = description];
+	}
+}
+
+// ----------------------------------------------------------------------------
+// helpers: policies, custom strategies, geometry and bitmap state
+// ----------------------------------------------------------------------------
+
+blind_deepseek_policy()
+{
+	return vision_policy_resolve([strategy = "deepseek_v41"], "");
+}
+
+blind_none_policy()
+{
+	return vision_policy_resolve([strategy = "none"], "");
+}
+
+blind_full_policy(strategy_name)
+{
+	return [
+		strategy = strategy_name,
+		patch_stride = 42,
+		max_image_tokens = 1024,
+		encode_quality = 90
+	];
+}
+
+blind_custom_resize_plan(width, height, policy)
+{
+	return [
+		width = width + policy.offset_w,
+		height = height + 10,
+		tokens = 7,
+		resized = 1,
+		strategy = "blind_custom_reported_strategy"
+	];
+}
+
+blind_resolution_plan(width, height, policy)
+{
+	return [
+		width = width,
+		height = height,
+		tokens = 1,
+		resized = 0,
+		strategy = "blind_registered_resolution"
+	];
+}
+
+blind_policy_for_plan(width, height, policy)
+{
+	return [
+		width = width,
+		height = height,
+		tokens = 1,
+		resized = 0,
+		strategy = "blind_policy_for_custom"
+	];
+}
+
+blind_coord_plan(width, height, policy)
+{
+	return [
+		width = width,
+		height = height,
+		tokens = 1,
+		resized = 0,
+		strategy = "blind_coord_custom"
+	];
+}
+
+blind_remember_example()
+{
+	reset_screenshot_state();
+	remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+}
+
+// ----------------------------------------------------------------------------
+// python_round — Python ties-to-even rounding
+// ----------------------------------------------------------------------------
+
+check("python_round 2.5 rounds to even 2", python_round(2.5) == 2, python_round(2.5));
+check("python_round 3.5 rounds to even 4", python_round(3.5) == 4, python_round(3.5));
+check("python_round 0.5 rounds to even 0", python_round(0.5) == 0, python_round(0.5));
+check("python_round 1.5 rounds to even 2", python_round(1.5) == 2, python_round(1.5));
+check("python_round 4.5 rounds down to 4", python_round(4.5) == 4, python_round(4.5));
+check("python_round 5.5 rounds up to 6", python_round(5.5) == 6, python_round(5.5));
+check("python_round 2.4 rounds down to 2", python_round(2.4) == 2, python_round(2.4));
+check("python_round 2.6 rounds up to 3", python_round(2.6) == 3, python_round(2.6));
+check("python_round -2.5 rounds to even -2", python_round(-2.5) == -2, python_round(-2.5));
+check("python_round -3.5 rounds to even -4", python_round(-3.5) == -4, python_round(-3.5));
+check("python_round -0.5 rounds to even 0", python_round(-0.5) == 0, python_round(-0.5));
+
+// ----------------------------------------------------------------------------
+// vision_policy_resolve — defaults, merging, auto selection and registration
+// ----------------------------------------------------------------------------
+
+p = vision_policy_resolve([]);
+check("policy_resolve defaults strategy to none for empty model", p.strategy == "none", p);
+check("policy_resolve default patch_stride is 42", p.patch_stride == 42, p.patch_stride);
+check("policy_resolve default max_image_tokens is 1024", p.max_image_tokens == 1024, p.max_image_tokens);
+check("policy_resolve default encode_quality is 90", p.encode_quality == 90, p.encode_quality);
+
+p = vision_policy_resolve([patch_stride = 21, max_image_tokens = 2048, encode_quality = 85], "");
+check("policy_resolve merges patch_stride override", p.patch_stride == 21, p.patch_stride);
+check("policy_resolve merges max_image_tokens override", p.max_image_tokens == 2048, p.max_image_tokens);
+check("policy_resolve merges encode_quality override", p.encode_quality == 85, p.encode_quality);
+
+p = vision_policy_resolve([custom_flag = 7, strategy = "none"], "");
+check("policy_resolve preserves custom override key", p.has("custom_flag") && p.custom_flag == 7, p);
+
+p = vision_policy_resolve(None, "DeepSeek");
+check("policy_resolve treats non-object policy as defaults", p.strategy == "deepseek_v41" && p.patch_stride == 42, p);
+
+p = vision_policy_resolve([], "deepseek");
+check("policy_resolve lowercase deepseek model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "DeepSeek");
+check("policy_resolve mixed-case DeepSeek model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "DEEPSEEK");
+check("policy_resolve uppercase DEEPSEEK model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "my-DeepSeek-model");
+check("policy_resolve embedded deepseek name selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([], "gpt-4o");
+check("policy_resolve non-deepseek model selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([], "");
+check("policy_resolve empty model name selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([], "deep seek");
+check("policy_resolve split deep-seek name selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "auto"], "deepseek");
+check("policy_resolve explicit auto with deepseek model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([strategy = "auto"], "gpt");
+check("policy_resolve explicit auto with non-deepseek model selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = ""], "deepseek");
+check("policy_resolve empty strategy with deepseek model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([strategy = ""], "gpt");
+check("policy_resolve empty strategy with non-deepseek model selects none", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "deepseek_v41"], "gpt");
+check("policy_resolve explicit deepseek_v41 kept for non-deepseek model", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_resolve([strategy = "none"], "deepseek");
+check("policy_resolve explicit none kept for deepseek model", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "blind_unknown_policy_strategy"], "deepseek");
+check("policy_resolve unknown strategy falls back to none despite deepseek model", p.strategy == "none", p);
+
+p = vision_policy_resolve([strategy = "auto"]);
+check("policy_resolve default model_name is empty and selects none", p.strategy == "none", p);
+
+vision_strategy_register("blind_registered_resolution_strategy", blind_resolution_plan);
+p = vision_policy_resolve([strategy = "blind_registered_resolution_strategy"], "gpt");
+check("policy_resolve keeps an explicit registered custom strategy", p.strategy == "blind_registered_resolution_strategy", p);
+
+p = vision_policy_resolve([strategy = "blind_registered_resolution_strategy"], "deepseek");
+check("policy_resolve keeps explicit registered strategy over deepseek model", p.strategy == "blind_registered_resolution_strategy", p);
+
+// ----------------------------------------------------------------------------
+// vision_policy_for — optional agt.model_config.name and vision policy
+// ----------------------------------------------------------------------------
+
+p = vision_policy_for(None);
+check("policy_for missing agent resolves unknown model to none", p.strategy == "none", p);
+
+p = vision_policy_for([]);
+check("policy_for agt without model_config resolves none", p.strategy == "none", p);
+
+p = vision_policy_for([model_config = []]);
+check("policy_for model_config without name resolves none", p.strategy == "none", p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4"]]);
+check("policy_for deepseek model name selects deepseek_v41", p.strategy == "deepseek_v41", p);
+check("policy_for deepseek model name keeps default patch_stride 42", p.patch_stride == 42, p.patch_stride);
+
+p = vision_policy_for([model_config = [name = "my-DeepSeek-coder"]]);
+check("policy_for embedded mixed-case deepseek name selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_for([model_config = [name = "gpt-4o"]]);
+check("policy_for non-deepseek model name selects none", p.strategy == "none", p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = [strategy = "none"]]]);
+check("policy_for vision explicit none overrides deepseek model name", p.strategy == "none", p);
+
+p = vision_policy_for([model_config = [name = "gpt-4o", vision = [strategy = "deepseek_v41"]]]);
+check("policy_for vision explicit deepseek_v41 overrides non-deepseek name", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = [patch_stride = 21]]]);
+check("policy_for partial vision override keeps model-selected strategy", p.strategy == "deepseek_v41", p);
+check("policy_for partial vision override applies patch_stride 21", p.patch_stride == 21, p.patch_stride);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = [custom_flag = 9]]]);
+check("policy_for partial vision override preserves custom key", p.has("custom_flag") && p.custom_flag == 9, p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = []]]);
+check("policy_for empty vision object resolves from model name", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = [strategy = "auto"]]]);
+check("policy_for vision auto with deepseek model selects deepseek_v41", p.strategy == "deepseek_v41", p);
+
+p = vision_policy_for([model_config = [name = "DeepSeek-V4", vision = [strategy = "blind_unknown_policy_for"]]]);
+check("policy_for unknown vision strategy falls back to none despite deepseek model", p.strategy == "none", p);
+
+vision_strategy_register("blind_policy_for_custom_strategy", blind_policy_for_plan);
+p = vision_policy_for([model_config = [name = "gpt-4o", vision = [strategy = "blind_policy_for_custom_strategy"]]]);
+check("policy_for keeps explicit registered custom vision strategy", p.strategy == "blind_policy_for_custom_strategy", p);
+
+// ----------------------------------------------------------------------------
+// vision_strategy_register and vision_preprocess_size — DeepSeek resize
+// ----------------------------------------------------------------------------
+
+r = vision_preprocess_size(1920, 1080, blind_deepseek_policy());
+check("preprocess 1920x1080 target width 1764", r.width == 1764, r);
+check("preprocess 1920x1080 target height 1008", r.height == 1008, r);
+check("preprocess 1920x1080 tokens 1008", r.tokens == 1008, r);
+check("preprocess 1920x1080 resized is 1", r.resized == 1, r);
+check("preprocess 1920x1080 reports strategy deepseek_v41", r.strategy == "deepseek_v41", r);
+
+r = vision_preprocess_size(800, 600, blind_deepseek_policy());
+check("preprocess 800x600 target width 798", r.width == 798, r);
+check("preprocess 800x600 target height 588", r.height == 588, r);
+check("preprocess 800x600 tokens 266", r.tokens == 266, r);
+check("preprocess 800x600 resized is 1", r.resized == 1, r);
+
+r = vision_preprocess_size(16, 16, blind_deepseek_policy());
+check("preprocess 16x16 minimum patch snaps width to 42", r.width == 42, r);
+check("preprocess 16x16 minimum patch snaps height to 42", r.height == 42, r);
+check("preprocess 16x16 has one token", r.tokens == 1, r);
+check("preprocess 16x16 marks resized", r.resized == 1, r);
+
+r = vision_preprocess_size(105, 105, blind_deepseek_policy());
+check("preprocess 105x105 ties-to-even snaps width to 84", r.width == 84, r);
+check("preprocess 105x105 ties-to-even snaps height to 84", r.height == 84, r);
+check("preprocess 105x105 has 4 tokens rather than 9", r.tokens == 4, r);
+check("preprocess 105x105 marks resized", r.resized == 1, r);
+
+r = vision_preprocess_size(63, 63, blind_deepseek_policy());
+check("preprocess 63x63 1.5-patch tie snaps to 84x84", r.width == 84 && r.height == 84, r);
+
+r = vision_preprocess_size(41, 41, blind_deepseek_policy());
+check("preprocess 41x41 below one patch rounds up to 42x42", r.width == 42 && r.height == 42, r);
+
+r = vision_preprocess_size(43, 43, blind_deepseek_policy());
+check("preprocess 43x43 just above one patch rounds down to 42x42", r.width == 42 && r.height == 42, r);
+
+r = vision_preprocess_size(1344, 1344, blind_deepseek_policy());
+check("preprocess exact token-cap 1344x1344 keeps dimensions", r.width == 1344 && r.height == 1344, r);
+check("preprocess exact token-cap 1344x1344 has 1024 tokens", r.tokens == 1024, r);
+check("preprocess exact token-cap 1344x1344 is not resized", r.resized == 0, r);
+
+r = vision_preprocess_size(4000, 2000, blind_deepseek_policy());
+check("preprocess 4000x2000 width is multiple of 42", r.width % 42 == 0, r);
+check("preprocess 4000x2000 height is multiple of 42", r.height % 42 == 0, r);
+check("preprocess 4000x2000 decrements the larger width to 1848x966", r.width == 1848 && r.height == 966, r);
+check("preprocess 4000x2000 has 1012 tokens after decrement", r.tokens == 1012, r);
+check("preprocess 4000x2000 tokens at most 1024", r.tokens <= 1024, r);
+check("preprocess 4000x2000 marks resized", r.resized == 1, r);
+
+r = vision_preprocess_size(10000, 10000, blind_deepseek_policy());
+check("preprocess 10000x10000 width is multiple of 42", r.width % 42 == 0, r);
+check("preprocess 10000x10000 height is multiple of 42", r.height % 42 == 0, r);
+check("preprocess 10000x10000 tokens at most 1024", r.tokens <= 1024, r);
+check("preprocess 10000x10000 marks resized", r.resized == 1, r);
+
+r = vision_preprocess_size(123, 77, blind_none_policy());
+check("preprocess none leaves width unchanged", r.width == 123, r);
+check("preprocess none leaves height unchanged", r.height == 77, r);
+check("preprocess none reports tokens 0", r.tokens == 0, r);
+check("preprocess none reports resized 0", r.resized == 0, r);
+check("preprocess none reports strategy none", r.strategy == "none", r);
+
+r = vision_preprocess_size(123, 77, blind_full_policy("blind_unregistered_size_strategy"));
+check("preprocess unregistered strategy falls back to none", r.strategy == "none", r);
+check("preprocess unregistered strategy keeps width unchanged", r.width == 123, r);
+check("preprocess unregistered strategy keeps height unchanged", r.height == 77, r);
+check("preprocess unregistered strategy reports tokens 0", r.tokens == 0, r);
+check("preprocess unregistered strategy reports resized 0", r.resized == 0, r);
+
+vision_strategy_register("blind_custom_resize_strategy", blind_custom_resize_plan);
+r = vision_preprocess_size(20, 40, [strategy = "blind_custom_resize_strategy", offset_w = 10]);
+check("preprocess custom registered strategy invokes fn with input width", r.width == 30, r);
+check("preprocess custom registered strategy invokes fn with input height", r.height == 50, r);
+check("preprocess custom registered strategy reports plan tokens", r.tokens == 7, r);
+check("preprocess custom registered strategy reports plan resized", r.resized == 1, r);
+check("preprocess custom registered strategy reports plan strategy", r.strategy == "blind_custom_reported_strategy", r);
+
+// registering another strategy must not disturb coordinate state
+blind_remember_example();
+vision_strategy_register("blind_coord_custom_strategy", blind_coord_plan);
+r = normalized_to_screen(500, 500);
+check("registering custom strategy leaves remembered coordinate mapping intact", std.is_json(r) && r[0] == 1061 && r[1] == 591, r);
+
+// ----------------------------------------------------------------------------
+// vision_preprocess_bitmap and vision_encode_jpeg
+// ----------------------------------------------------------------------------
+
+bmp = bitmap.bitmap(100, 60);
+bmp.clear(255, 0, 0);
+r = vision_preprocess_bitmap(bmp, blind_deepseek_policy());
+check("preprocess_bitmap reports raw width 100", r.raw_w == 100, r);
+check("preprocess_bitmap reports raw height 60", r.raw_h == 60, r);
+check("preprocess_bitmap reports resized width 84", r.width == 84, r);
+check("preprocess_bitmap reports resized height 42", r.height == 42, r);
+check("preprocess_bitmap reports tokens 2", r.tokens == 2, r);
+check("preprocess_bitmap reports resized 1", r.resized == 1, r);
+check("preprocess_bitmap reports strategy deepseek_v41", r.strategy == "deepseek_v41", r);
+check("preprocess_bitmap mutates bitmap width to 84", bmp.width() == 84, bmp.width());
+check("preprocess_bitmap mutates bitmap height to 42", bmp.height() == 42, bmp.height());
+
+bmp = bitmap.bitmap(50, 30);
+bmp.clear(0, 255, 0);
+r = vision_preprocess_bitmap(bmp, blind_none_policy());
+check("preprocess_bitmap none reports raw width 50", r.raw_w == 50, r);
+check("preprocess_bitmap none reports raw height 30", r.raw_h == 30, r);
+check("preprocess_bitmap none reports width 50", r.width == 50, r);
+check("preprocess_bitmap none reports height 30", r.height == 30, r);
+check("preprocess_bitmap none reports tokens 0", r.tokens == 0, r);
+check("preprocess_bitmap none reports resized 0", r.resized == 0, r);
+check("preprocess_bitmap none reports strategy none", r.strategy == "none", r);
+check("preprocess_bitmap none keeps bitmap width 50", bmp.width() == 50, bmp.width());
+check("preprocess_bitmap none keeps bitmap height 30", bmp.height() == 30, bmp.height());
+
+bmp = bitmap.bitmap(4, 4);
+bmp.clear(0, 0, 255);
+jpg = vision_encode_jpeg(bmp);
+check("vision_encode_jpeg returns binary for a 4x4 bitmap", !std.is_none(jpg) && std.len(jpg) > 0, jpg);
+check("vision_encode_jpeg accepts an explicit quality argument", !std.is_none(vision_encode_jpeg(bmp, 40)) && std.len(vision_encode_jpeg(bmp, 40)) > 0, "quality 40");
+
+// Empty-dimension JPEG cases cannot be constructed with bitmap.bitmap: the built-in
+// constructor rejects zero width/height before vision_encode_jpeg is called.
+
+// ----------------------------------------------------------------------------
+// screenshot geometry and coordinate mapping
+// ----------------------------------------------------------------------------
+
+// normalized examples from the specification
+blind_remember_example();
+r = normalized_to_screen(0, 0);
+check("normalized (0,0) maps to monitor origin [100,50]", std.is_json(r) && r[0] == 100 && r[1] == 50, r);
+
+blind_remember_example();
+r = normalized_to_screen(500, 500);
+check("normalized (500,500) maps to [1061,591]", std.is_json(r) && r[0] == 1061 && r[1] == 591, r);
+
+blind_remember_example();
+r = normalized_to_screen(999, 999);
+check("normalized (999,999) clamps to bottom-right [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+blind_remember_example();
+r = normalized_to_screen(999, 0);
+check("normalized bottom-right x clamps while top y stays origin", std.is_json(r) && r[0] == 2019 && r[1] == 50, r);
+
+// absolute examples from the specification
+blind_remember_example();
+r = absolute_to_screen(882, 504);
+check("absolute (882,504) maps through sent image to [1060,590]", std.is_json(r) && r[0] == 1060 && r[1] == 590, r);
+
+blind_remember_example();
+r = absolute_to_screen(1763, 1007);
+check("absolute (1763,1007) clamps to bottom-right [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+blind_remember_example();
+r = absolute_to_screen(0, 0);
+check("absolute (0,0) maps to monitor origin [100,50]", std.is_json(r) && r[0] == 100 && r[1] == 50, r);
+
+blind_remember_example();
+r = absolute_to_screen(1764, 1008);
+check("absolute exact delivered corner clamps to bottom-right [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+blind_remember_example();
+r = absolute_to_screen(-10, -10);
+check("absolute negative coordinates clamp to monitor origin [100,50]", std.is_json(r) && r[0] == 100 && r[1] == 50, r);
+
+blind_remember_example();
+r = absolute_to_screen(5000, 5000);
+check("absolute oversized coordinates clamp to bottom-right [2019,1129]", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+// coordinate mode detection: [0,999] normalized, anything outside absolute
+check("is_pixel_coordinates (0,0) is normalized 0", is_pixel_coordinates(0, 0) == 0, is_pixel_coordinates(0, 0));
+check("is_pixel_coordinates (999,999) is normalized 0", is_pixel_coordinates(999, 999) == 0, is_pixel_coordinates(999, 999));
+check("is_pixel_coordinates (500,500) is normalized 0", is_pixel_coordinates(500, 500) == 0, is_pixel_coordinates(500, 500));
+check("is_pixel_coordinates x=-1 is pixel 1", is_pixel_coordinates(-1, 500) == 1, is_pixel_coordinates(-1, 500));
+check("is_pixel_coordinates x=1000 is pixel 1", is_pixel_coordinates(1000, 500) == 1, is_pixel_coordinates(1000, 500));
+check("is_pixel_coordinates y=-1 is pixel 1", is_pixel_coordinates(500, -1) == 1, is_pixel_coordinates(500, -1));
+check("is_pixel_coordinates y=1000 is pixel 1", is_pixel_coordinates(500, 1000) == 1, is_pixel_coordinates(500, 1000));
+check("is_pixel_coordinates supplied end_x=1000 is pixel 1", is_pixel_coordinates(100, 200, 1000, 500) == 1, is_pixel_coordinates(100, 200, 1000, 500));
+check("is_pixel_coordinates supplied end_x=-1 is pixel 1", is_pixel_coordinates(100, 200, -1, 500) == 1, is_pixel_coordinates(100, 200, -1, 500));
+check("is_pixel_coordinates supplied end_y=1000 is pixel 1", is_pixel_coordinates(100, 200, 500, 1000) == 1, is_pixel_coordinates(100, 200, 500, 1000));
+check("is_pixel_coordinates supplied end_y=-1 is pixel 1", is_pixel_coordinates(100, 200, 500, -1) == 1, is_pixel_coordinates(100, 200, 500, -1));
+check("is_pixel_coordinates supplied ends inside 0..999 is normalized 0", is_pixel_coordinates(100, 200, 999, 999) == 0, is_pixel_coordinates(100, 200, 999, 999));
+check("is_pixel_coordinates omitted ends inside is normalized 0", is_pixel_coordinates(100, 200) == 0, is_pixel_coordinates(100, 200));
+check("is_pixel_coordinates supplied end_x only outside is pixel 1", is_pixel_coordinates(100, 200, 1000) == 1, is_pixel_coordinates(100, 200, 1000));
+check("is_pixel_coordinates supplied end_y only outside is pixel 1", is_pixel_coordinates(100, 200, None, 1000) == 1, is_pixel_coordinates(100, 200, None, 1000));
+
+// coordinates_to_screen dispatches normalized vs absolute
+blind_remember_example();
+r = coordinates_to_screen(500, 500);
+check("coordinates_to_screen in-range uses normalized mapping", std.is_json(r) && r[0] == 1061 && r[1] == 591, r);
+
+blind_remember_example();
+r = coordinates_to_screen(1000, 500);
+check("coordinates_to_screen x=1000 uses pixel mapping to [1188,586]", std.is_json(r) && r[0] == 1188 && r[1] == 586, r);
+
+blind_remember_example();
+r = coordinates_to_screen(500, 1000);
+check("coordinates_to_screen y=1000 uses pixel mapping to [644,1121]", std.is_json(r) && r[0] == 644 && r[1] == 1121, r);
+
+blind_remember_example();
+r = coordinates_to_screen(999, 999);
+check("coordinates_to_screen boundary 999 uses normalized mapping", std.is_json(r) && r[0] == 2019 && r[1] == 1129, r);
+
+blind_remember_example();
+r = coordinates_to_screen(-1, 500);
+check("coordinates_to_screen negative x uses clamped pixel mapping to [100,586]", std.is_json(r) && r[0] == 100 && r[1] == 586, r);
+
+// coordinates_to_screen_pair
+blind_remember_example();
+pair = coordinates_to_screen_pair(500, 500);
+check("coordinates_to_screen_pair no-end returns normalized mode", std.is_json(pair) && pair.mode == "normalized", pair);
+check("coordinates_to_screen_pair no-end keeps from [500,500]", std.is_json(pair) && pair.from[0] == 500 && pair.from[1] == 500, pair);
+check("coordinates_to_screen_pair no-end omits to", std.is_json(pair) && !pair.has("to"), pair);
+
+blind_remember_example();
+pair = coordinates_to_screen_pair(500, 500, 800, 700);
+check("coordinates_to_screen_pair all in-range returns normalized mode", std.is_json(pair) && pair.mode == "normalized", pair);
+check("coordinates_to_screen_pair all in-range preserves raw from", std.is_json(pair) && pair.from[0] == 500 && pair.from[1] == 500, pair);
+check("coordinates_to_screen_pair all in-range preserves raw to", std.is_json(pair) && pair.to[0] == 800 && pair.to[1] == 700, pair);
+
+blind_remember_example();
+pair = coordinates_to_screen_pair(500, 500, 1000, 500);
+check("coordinates_to_screen_pair end_x outside switches whole gesture to pixels", std.is_json(pair) && pair.mode == "pixels", pair);
+check("coordinates_to_screen_pair pixels mode preserves raw start", std.is_json(pair) && pair.from[0] == 500 && pair.from[1] == 500, pair);
+check("coordinates_to_screen_pair pixels mode preserves raw end", std.is_json(pair) && pair.to[0] == 1000 && pair.to[1] == 500, pair);
+
+blind_remember_example();
+pair = coordinates_to_screen_pair(1000, 500, 500, 500);
+check("coordinates_to_screen_pair start_x outside also switches whole gesture to pixels", std.is_json(pair) && pair.mode == "pixels", pair);
+
+blind_remember_example();
+pair = coordinates_to_screen_pair(500, 500, 500, 1000);
+check("coordinates_to_screen_pair end_y outside switches whole gesture to pixels", std.is_json(pair) && pair.mode == "pixels", pair);
+
+blind_remember_example();
+pair = coordinates_to_screen_pair(1000, 500, 500, 1000);
+check("coordinates_to_screen_pair mixed start/end outside returns pixels mode", std.is_json(pair) && pair.mode == "pixels", pair);
+
+// reset and missing geometry
+reset_screenshot_state();
+check("normalized_to_screen returns None after reset", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+reset_screenshot_state();
+check("absolute_to_screen returns None after reset", std.is_none(absolute_to_screen(882, 504)), absolute_to_screen(882, 504));
+reset_screenshot_state();
+check("coordinates_to_screen returns None after reset", std.is_none(coordinates_to_screen(500, 500)), coordinates_to_screen(500, 500));
+reset_screenshot_state();
+check("coordinates_to_screen_pair returns None after reset", std.is_none(coordinates_to_screen_pair(500, 500)), coordinates_to_screen_pair(500, 500));
+
+blind_remember_example();
+reset_screenshot_state();
+check("reset clears previously installed normalized geometry", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+r = normalized_to_screen(0, 0);
+check("remember after reset installs fresh geometry", std.is_json(r) && r[0] == 100 && r[1] == 50, r);
+
+reset_screenshot_state();
+remember_screenshot_geometry(10, 20, 100, 100, 50, 50);
+r = normalized_to_screen(0, 0);
+check("remember replaces prior geometry with new origin", std.is_json(r) && r[0] == 10 && r[1] == 20, r);
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+r = normalized_to_screen(500, 500);
+check("remember second call replaces prior geometry and dimensions", std.is_json(r) && r[0] == 1061 && r[1] == 591, r);
+
+// invalid geometry: dimensions must be positive
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 0, 1080, 1764, 1008);
+check("remember rejects zero screen_w and mappings return None", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 0, 1764, 1008);
+check("remember rejects zero screen_h and mappings return None", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 0, 1008);
+check("remember rejects zero sent_w and mappings return None", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 0);
+check("remember rejects zero sent_h and mappings return None", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, -1920, 1080, 1764, 1008);
+check("remember rejects negative screen_w and mappings return None", std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+reset_screenshot_state();
+remember_screenshot_geometry(100, 50, 1920, 1080, -1764, 1008);
+check("remember rejects negative sent_w and mappings return None", std.is_none(absolute_to_screen(882, 504)), absolute_to_screen(882, 504));
+
+// ----------------------------------------------------------------------------
+// execute_computer_action — coordinate-free validation paths
+// ----------------------------------------------------------------------------
+
+managed agt = stub_agent();
+
+reset_screenshot_state();
+r = execute_computer_action(agt, [action = "move"]);
+check("execute move with no geometry returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute move with no geometry error mentions No screenshot", std.is_json(r) && r.has("error") && r.error.contains("No screenshot"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "blind_unknown_computer_action"]);
+check("execute unknown action returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute unknown action error mentions Unknown action", std.is_json(r) && r.has("error") && r.error.contains("Unknown action"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "move"]);
+check("execute move without coordinates returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute move without coordinates error mentions x", std.is_json(r) && r.has("error") && r.error.contains("x"), r);
+check("execute move without coordinates error mentions y", std.is_json(r) && r.has("error") && r.error.contains("y"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "move", y = 200]);
+check("execute move without x returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute move without x error mentions x", std.is_json(r) && r.has("error") && r.error.contains("x"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "move", x = 200]);
+check("execute move without y returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute move without y error mentions y", std.is_json(r) && r.has("error") && r.error.contains("y"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "drag", x = 100, y = 100]);
+check("execute drag without end coordinates returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute drag without end coordinates error mentions end_x", std.is_json(r) && r.has("error") && r.error.contains("end_x"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "scroll", x = 500, y = 500]);
+check("execute scroll missing delta returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute scroll missing delta error mentions nonzero", std.is_json(r) && r.has("error") && r.error.contains("nonzero"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "scroll", x = 500, y = 500, scroll_delta_y = 0]);
+check("execute scroll zero delta returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute scroll zero delta error mentions nonzero", std.is_json(r) && r.has("error") && r.error.contains("nonzero"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "type", text = ""]);
+check("execute type empty text returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute type empty text error mentions text", std.is_json(r) && r.has("error") && r.error.contains("text"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "type"]);
+check("execute type missing text returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute type missing text error mentions text", std.is_json(r) && r.has("error") && r.error.contains("text"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "key_press", text = ""]);
+check("execute key_press empty text returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute key_press empty text error mentions text", std.is_json(r) && r.has("error") && r.error.contains("text"), r);
+
+blind_remember_example();
+r = execute_computer_action(agt, [action = "key_press"]);
+check("execute key_press missing text returns ok=0", std.is_json(r) && r.ok == 0, r);
+check("execute key_press missing text error mentions text", std.is_json(r) && r.has("error") && r.error.contains("text"), r);
+
+// ----------------------------------------------------------------------------
+// add_tools — exact tool registration and computer_action schema basics
+// ----------------------------------------------------------------------------
+
+managed schema_agt = stub_agent();
+add_tools(schema_agt);
+
+check("add_tools registers exactly three tools", schema_agt.added_tools.size() == 3, schema_agt.added_tools.size());
+check("add_tools registers desktop_state", schema_agt.calls.has("desktop_state"), schema_agt.added_tools);
+check("add_tools registers desktop_zoom", schema_agt.calls.has("desktop_zoom"), schema_agt.added_tools);
+check("add_tools registers computer_action", schema_agt.calls.has("computer_action"), schema_agt.added_tools);
+check("computer_action exposes a params object", std.is_json(schema_agt.calls.computer_action.params) && schema_agt.calls.computer_action.params.size() > 0, schema_agt.calls.computer_action.params);
+
+cp = schema_agt.calls.computer_action.params;
+
+check("computer_action descriptor has 8 entries including additionalProperties=false",
+	std.is_json(cp) && cp.size() == 8 && cp.has("additionalProperties") && cp.additionalProperties == false,
+	cp);
+check("computer_action schema lists action", std.is_json(cp) && cp.has("action"), cp);
+check("computer_action schema lists x", std.is_json(cp) && cp.has("x"), cp);
+check("computer_action schema lists y", std.is_json(cp) && cp.has("y"), cp);
+check("computer_action schema lists end_x", std.is_json(cp) && cp.has("end_x"), cp);
+check("computer_action schema lists end_y", std.is_json(cp) && cp.has("end_y"), cp);
+check("computer_action schema lists text", std.is_json(cp) && cp.has("text"), cp);
+check("computer_action schema lists scroll_delta_y", std.is_json(cp) && cp.has("scroll_delta_y"), cp);
+
+check("computer_action action enum is exact list",
+	std.is_json(cp) && cp.has("action") && std.is_json(cp.action) && cp.action.size() == 8 &&
+	cp.action[0] == "left_click" && cp.action[1] == "right_click" && cp.action[2] == "double_click" &&
+	cp.action[3] == "move" && cp.action[4] == "drag" && cp.action[5] == "scroll" &&
+	cp.action[6] == "type" && cp.action[7] == "key_press",
+	cp);
+
+check("computer_action x is an integer schema",
+	std.is_json(cp) && cp.has("x") && cp.x.starts("int(0,999)"),
+	cp);
+check("computer_action y is an integer schema",
+	std.is_json(cp) && cp.has("y") && cp.y.starts("int(0,999)"),
+	cp);
+check("computer_action end_x is an integer schema",
+	std.is_json(cp) && cp.has("end_x") && cp.end_x.starts("int(0,999)"),
+	cp);
+check("computer_action end_y is an integer schema",
+	std.is_json(cp) && cp.has("end_y") && cp.end_y.starts("int(0,999)"),
+	cp);
+
+check("computer_action x schema mentions range 0..999",
+	std.is_json(cp) && cp.has("x") && cp.x.contains("0") && cp.x.contains("999"),
+	cp);
+check("computer_action y schema mentions range 0..999",
+	std.is_json(cp) && cp.has("y") && cp.y.contains("0") && cp.y.contains("999"),
+	cp);
+check("computer_action end_x schema mentions range 0..999",
+	std.is_json(cp) && cp.has("end_x") && cp.end_x.contains("0") && cp.end_x.contains("999"),
+	cp);
+check("computer_action end_y schema mentions range 0..999",
+	std.is_json(cp) && cp.has("end_y") && cp.end_y.contains("0") && cp.end_y.contains("999"),
+	cp);
+
+// ----------------------------------------------------------------------------
+
+std.print("\nBLIND CONTRACT TEST: ", passed, " passed, ", failed, " failed\n");
+
+if(failed)
+{
+	std.runtime_error("blind contract test failed: " + failed + " check(s)");
+	std.exitprocess(1);
+}

@@ -51,10 +51,49 @@ check("flat model loaded", cfg.name == "main-model", cfg.name);
 check("flat context loaded", cfg.max_tokens == 32000, std.string(cfg.max_tokens));
 check("flat agents loaded", cfg.max_running_agents == 3, std.string(cfg.max_running_agents));
 
+// ── optional vision preprocessing policy ────────────────────────────────────
+
+vision_cfg = ModelConfig();
+check("from_json accepts nested vision policy", vision_cfg.from_json([
+	url = "http://localhost:8002",
+	name = "deepseek-flash",
+	vision = [strategy = "deepseek_v41", patch_stride = 42, max_image_tokens = 1024, encode_quality = 85],
+]), vision_cfg.vision);
+check("nested vision loaded", vision_cfg.vision.strategy == "deepseek_v41"
+	&& vision_cfg.vision.patch_stride == 42 && vision_cfg.vision.max_image_tokens == 1024
+	&& vision_cfg.vision.encode_quality == 85, vision_cfg.vision);
+check("to_json serializes vision", vision_cfg.to_json().has("vision")
+	&& vision_cfg.to_json().vision.strategy == "deepseek_v41", vision_cfg.to_json());
+
+vision_copy = vision_cfg.copy();
+check("copy keeps vision", vision_copy.vision.strategy == "deepseek_v41"
+	&& vision_copy.vision.max_image_tokens == 1024, vision_copy.vision);
+vision_copy.vision.strategy = "none";
+check("copy vision is independent", vision_cfg.vision.strategy == "deepseek_v41"
+	&& vision_copy.vision.strategy == "none",
+	[orig = vision_cfg.vision.strategy, c = vision_copy.vision.strategy]);
+
+flat_vision = ModelConfig();
+check("from_json accepts flat vision aliases", flat_vision.from_json([
+	url = "http://localhost:8003",
+	vision_strategy = "none",
+	vision_patch_stride = 64,
+	vision_max_image_tokens = 2048,
+	vision_max_tokens = 512,
+]), flat_vision.vision);
+check("flat vision aliases become policy", flat_vision.vision.strategy == "none"
+	&& flat_vision.vision.patch_stride == 64 && flat_vision.vision.max_image_tokens == 2048,
+	flat_vision.vision);
+
+plain_cfg = ModelConfig();
+plain_cfg.set("http://localhost:8004", "tok", "plain", 32000, 1, false);
+check("set clears vision", plain_cfg.vision.size() == 0 && !plain_cfg.to_json().has("vision"), plain_cfg.to_json());
+
 // ── profile save/load in the same file ───────────────────────────────────────
 
 worker_cfg = ModelConfig();
 worker_cfg.set("http://localhost:8001", "wtok", "worker-model", 64000, 8, false);
+worker_cfg.vision = [strategy = "deepseek_v41", max_image_tokens = 1024];
 
 check("save worker profile", worker_cfg.save_profile(path, "worker"), path);
 
@@ -62,6 +101,8 @@ loaded_worker = ModelConfig();
 check("load worker profile", loaded_worker.load_profile(path, "worker", false), path);
 check("worker profile url", loaded_worker.url == "http://localhost:8001", loaded_worker.url);
 check("worker profile model", loaded_worker.name == "worker-model", loaded_worker.name);
+check("worker profile vision survives save/load", loaded_worker.vision.strategy == "deepseek_v41"
+	&& loaded_worker.vision.max_image_tokens == 1024, loaded_worker.vision);
 
 loaded_default = ModelConfig();
 check("default profile survives profile save", loaded_default.load_profile(path, "default", false), path);

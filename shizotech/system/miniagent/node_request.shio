@@ -1,0 +1,26 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  node_request.shio — the result shape of one direct Node.request() call
+//
+//  Shared by node_lib.shio (the real Node) and all_nodes.shio (ALL NODES),
+//  because node_lib includes all_nodes after its own definitions and the
+//  virtual node has to compile on its own too.
+// ═════════════════════════════════════════════════════════════════════════════
+
+NODE_REQUEST_POLL_MS = 100;
+
+// the result of one direct request, in the shape every front end reads:
+// [ok, reports = [[report, time, time_str]], error, taskid, workspace_id, state]
+node_request_result(ok, report, error = "", taskid = "", workspace_id = "", state = "") {
+    return [
+        ok = ok ? true : false,
+        error = std.string(error ?? ""),
+        taskid = std.string(taskid ?? ""),
+        workspace_id = std.string(workspace_id ?? ""),
+        state = std.string(state ?? ""),
+        reports = [[
+            report = std.string(report ?? ""),
+            time = std.millis(),
+            time_str = std.timestamp(),
+        ]],
+    ];
+}

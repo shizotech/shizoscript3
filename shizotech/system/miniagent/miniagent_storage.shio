@@ -62,3 +62,10 @@ miniagent_node_architecture() {
 miniagent_workspaces_root() {
     return miniagent_home() + "/workspaces";
 }
+
+// ALL NODES: the workspace groups of the virtual node that orchestrates the
+// other nodes. Not tied to a user project directory: each group lives in its
+// own internal folder below this root.
+miniagent_all_nodes_root() {
+    return miniagent_home() + "/all_nodes";
+}

@@ -1,0 +1,1092 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  all_nodes.shio — the fixed ALL NODES node and its node-group workspaces
+//
+//  ALL NODES is a virtual node on top of the network's node list. Its
+//  workspaces are not project folders: each one is a group of nodes (the node
+//  ids of the network), stored below std.user_path()/miniagent/all_nodes.
+//
+//  A session in a group workspace runs the role "meta":
+//
+//      roles/meta/ROLE.shio  — the orchestrator agent, no file/command tools;
+//                              its tools call back into this host over the
+//                              JSON-line session protocol (`meta_call`), so
+//                              the node's own `NodePeers` and API do the work.
+//
+//  The group workspace still owns a GoalScheduler (`Workspace.add_task` uses
+//  `session_role = "meta"`), so a recurring goal like "check all nodes and
+//  their sessions for errors and write a report" runs meta sessions.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "node_request"
+#include "node_api"
+#include "workspaces"
+#include "node_peers"
+#include "shizonet_ai"
+
+ALL_NODES_ID = "all-nodes";
+ALL_NODES_NAME = "ALL NODES";
+ALL_NODES_DESCRIPTION = "Groups of nodes, managed together by a meta agent that sees their sessions.";
+ALL_NODES_META_ROLE = "meta";
+META_SESSION_HISTORY_MAX_BYTES = 40000;
+META_CALL_API_TIMEOUT_MS = 12000;
+META_SESSION_API_TIMEOUT_MS = 30000;
+
+meta_known_nodes(infos) {
+    out = [];
+    if(std.is_list(infos)) {
+        for(info : infos)
+            out.push_back(ws_str(info.id) + " (" + ws_str(info.name) + ")");
+    }
+    return out;
+}
+
+meta_state_matches(state, active, filter) {
+    f = ws_str(filter).strip().lowercase();
+    if(!f || f == "all")
+        return true;
+    if(f == "open")
+        return (active ? true : false) || state == "queued" || state == "planned";
+    if(f == "active")
+        return active ? true : false;
+    if(f == "finished" || f == "done" || f == "completed")
+        return state == "finished";
+    if(f == "error")
+        return state == "failed";
+    return state == f;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  The orchestration tools of the meta agent: scoped to one group workspace.
+// ─────────────────────────────────────────────────────────────────────────────
+
+class MetaOrchestrator {
+    node = None;            // AllNodesNode
+
+    __init__(_node) {
+        node = _node;
+    }
+
+    owner() {
+        return node ? node.owner : None;
+    }
+
+    group_ids(workspace_id) {
+        rec = node.registry.record(ws_str(workspace_id));
+        if(!std.is_json(rec) || !std.is_list(rec.nodes))
+            return [];
+        return ws_node_ids(rec.nodes);
+    }
+
+    node_info(id) {
+        host = this.owner();
+        if(!host)
+            return None;
+
+        if(id == "local") {
+            ws = [];
+            try { ws = host.workspaces_summary(64); } catch(e) { ws = []; }
+
+            active = 0;
+            try { active = host.ensure_workspace_registry().manager.active_count(); } catch(e) { active = 0; }
+
+            name = "Node";
+            try { name = host.node_name(); } catch(e) { name = "Node"; }
+            desc = "";
+            try { desc = ws_str(host.description); } catch(e) { desc = ""; }
+            model = "";
+            try { model = ws_str(host.cfg.name); } catch(e) { model = ""; }
+            has_goals = false;
+            try { has_goals = host.goals ? true : false; } catch(e) { has_goals = false; }
+
+            return [
+                id = "local",
+                name = name,
+                kind = "node",
+                local = json.bool(true),
+                online = json.bool(true),
+                ip = "",
+                description = desc,
+                model = model,
+                goals = json.bool(has_goals),
+                api = json.bool(true),
+                busy = json.bool(active > 0),
+                tasks_running = active,
+                workspaces = ws,
+            ];
+        }
+
+        peers = None;
+        try { peers = host.peers; } catch(e) { peers = None; }
+        if(!peers)
+            return None;
+
+        rec = peers.find(id);
+        if(!rec)
+            return None;
+
+        info = std.is_json(rec.info) ? rec.info : [];
+        ws = ai_opt_list(info, "workspaces");
+
+        return [
+            id = ws_str(rec.id),
+            name = ws_str(rec.name),
+            kind = ai_str(rec.kind, "node"),
+            local = json.bool(false),
+            online = json.bool(rec.online ? true : false),
+            ip = ai_str(rec.ip),
+            description = ai_field(info, "description", ""),
+            model = ai_field(info, "model", ""),
+            goals = json.bool(ai_opt(info, "goals", 0) ? true : false),
+            api = json.bool(ai_opt(info, "api", 0) ? true : false),
+            busy = json.bool(ai_opt(info, "busy", 0) ? true : false),
+            tasks_running = std.int(ai_opt(info, "tasks_running", 0)),
+            workspaces = ws,
+        ];
+    }
+
+    nodes(workspace_id) {
+        ids = group_ids(workspace_id);
+        out = [];
+
+        for(id : ids) {
+            info = node_info(id);
+            if(info)
+                out.push_back(info);
+            else
+                out.push_back([
+                    id = id,
+                    name = id,
+                    kind = "node",
+                    local = json.bool(false),
+                    online = json.bool(false),
+                    known = json.bool(false),
+                    workspaces = [],
+                ]);
+        }
+
+        return out;
+    }
+
+    resolve_node(workspace_id, token) {
+        want = ws_str(token).strip();
+        if(!want)
+            return None;
+
+        infos = nodes(workspace_id);
+
+        for(info : infos) {
+            if(ws_str(info.id) == want)
+                return info;
+        }
+
+        low = want.lowercase();
+        for(info : infos) {
+            if(ws_str(info.name).lowercase() == low)
+                return info;
+        }
+
+        return None;
+    }
+
+    // One JSON API call on a group node: the local node's ApiRouter table
+    // directly, a remote node through NodePeers (ShizoNet ai_api, no HTTP).
+    node_call(node_id, method, path, body = None, query = None, timeout = 0) {
+        host = this.owner();
+        if(!host)
+            return [ok = false, status_code = 0, data = None, error = "No local node owns this ALL NODES host"];
+
+        if(node_id == "local") {
+            table = host.api_table;
+            if(!table) {
+                try { table = host.start_api_table(host.api_token); } catch(e) { table = None; }
+            }
+            if(!table)
+                return [ok = false, status_code = 0, data = None, error = "The local node has no API table"];
+
+            headers = [];
+            tok = ws_str(host.api_token);
+            if(tok)
+                headers["Authorization"] = "Bearer " + tok;
+
+            r = None;
+            try { r = table.dispatch(std.string(method), std.string(path), body, query, headers); } catch(e) { r = None; }
+            if(!std.is_json(r))
+                return [ok = false, status_code = 0, data = None, error = "The local node API call failed"];
+
+            parsed = r.json;
+            return [
+                ok = json.bool(std.int(r.status_code) >= 200 && std.int(r.status_code) < 300 && std.is_json(parsed) && parsed.ok),
+                status_code = std.int(r.status_code),
+                data = std.is_json(parsed) && parsed.has("data") ? parsed.data : None,
+                error = std.is_json(parsed) && parsed.has("error") ? ws_str(parsed.error) : "",
+                json = parsed,
+            ];
+        }
+
+        peers = None;
+        try { peers = host.peers; } catch(e) { peers = None; }
+        if(!peers)
+            return [ok = false, status_code = 503, data = None, error = "This node is not on ShizoNet"];
+
+        r = peers.call(node_id, std.string(method), std.string(path), body, query, timeout);
+        parsed = None;
+        text = ws_str(r.body);
+        if(text) {
+            try { parsed = std.json(text, true); } catch(e) { parsed = None; }
+        }
+
+        error = "";
+        if(std.is_json(parsed) && parsed.has("error"))
+            error = ws_str(parsed.error);
+        if(!error && !r.ok)
+            error = "the node did not answer";
+        if(!error && !(std.int(r.status_code) == 200 && std.is_json(parsed) && parsed.ok))
+            error = "the node refused the call (status " + std.string(r.status_code) + ")";
+
+        return [
+            ok = json.bool(r.ok && std.int(r.status_code) == 200 && std.is_json(parsed) && parsed.ok),
+            status_code = std.int(r.status_code),
+            data = std.is_json(parsed) && parsed.has("data") ? parsed.data : None,
+            error = error,
+            json = parsed,
+        ];
+    }
+
+    resolve_workspace(info, token) {
+        want = ws_str(token).strip();
+        if(!want)
+            want = "node";
+
+        wslist = std.is_list(info.workspaces) ? info.workspaces : [];
+        for(w : wslist) {
+            if(ws_str(w.id) == want)
+                return [id = ws_str(w.id), name = ws_str(w.name)];
+        }
+
+        low = want.lowercase();
+        for(w : wslist) {
+            if(ws_str(w.name).lowercase() == low)
+                return [id = ws_str(w.id), name = ws_str(w.name)];
+        }
+
+        return None;
+    }
+
+    resolve_workspace_live(info, token) {
+        ws = resolve_workspace(info, token);
+        if(ws)
+            return ws;
+
+        // The node's published routing table may lag a fresh workspace: ask it.
+        r = node_call(info.id, "GET", "/api/workspaces", None, None, META_CALL_API_TIMEOUT_MS);
+        if(!r.ok)
+            return None;
+
+        wslist = std.is_list(r.data.workspaces) ? r.data.workspaces : [];
+        if(std.is_json(r.data.general))
+            wslist.push_back(r.data.general);
+
+        want = ws_str(token).strip();
+        if(!want)
+            want = "node";
+        low = want.lowercase();
+
+        for(w : wslist) {
+            if(ws_str(w.id) == want)
+                return [id = ws_str(w.id), name = ws_str(w.name)];
+        }
+        for(w : wslist) {
+            if(ws_str(w.name).lowercase() == low)
+                return [id = ws_str(w.id), name = ws_str(w.name)];
+        }
+
+        return None;
+    }
+
+    // ── tools ────────────────────────────────────────────────────────────────
+
+    tool_get_nodes(workspace_id) {
+        infos = nodes(workspace_id);
+        return [
+            ok = json.bool(true),
+            count = infos.size(),
+            nodes = infos,
+        ];
+    }
+
+    tool_list_sessions(workspace_id, args) {
+        node_filter = ws_str(args.node).strip();
+        ws_filter = ws_str(args.workspace).strip();
+        state_filter = ws_str(args.state).strip();
+
+        infos = nodes(workspace_id);
+        chosen = None;
+
+        if(node_filter) {
+            chosen = resolve_node(workspace_id, node_filter);
+            if(!chosen) {
+                return [
+                    ok = false,
+                    error = "Unknown node '" + node_filter + "' in this group.",
+                    known_nodes = meta_known_nodes(infos),
+                    hint = "Use get_nodes to see the nodes the group contains (id or name).",
+                ];
+            }
+        }
+
+        sessions = [];
+        unavailable = [];
+
+        for(info : infos) {
+            if(chosen && ws_str(info.id) != ws_str(chosen.id))
+                continue;
+
+            if(!(info.online ? true : false)) {
+                unavailable.push_back([
+                    node = ws_str(info.id),
+                    node_name = ws_str(info.name),
+                    online = json.bool(false),
+                    error = "node offline",
+                ]);
+                continue;
+            }
+
+            r = node_call(info.id, "GET", "/api/tasks/overview", None, None, META_CALL_API_TIMEOUT_MS);
+            if(!r.ok) {
+                unavailable.push_back([
+                    node = ws_str(info.id),
+                    node_name = ws_str(info.name),
+                    online = json.bool(true),
+                    error = r.error ? r.error : "the node did not answer",
+                ]);
+                continue;
+            }
+
+            wslist = std.is_list(r.data.workspaces) ? r.data.workspaces : [];
+
+            for(ws : wslist) {
+                w_id = ws_str(ws.id);
+                w_name = ws_str(ws.name);
+
+                if(ws_filter && w_id != ws_filter && w_name.lowercase() != ws_filter.lowercase())
+                    continue;
+
+                slist = std.is_list(ws.sessions) ? ws.sessions : [];
+
+                for(s : slist) {
+                    st = ws_str(s.state);
+                    active = s.active ? true : false;
+
+                    if(!meta_state_matches(st, active, state_filter))
+                        continue;
+
+                    rep = ws_str(s.report);
+                    err = ws_str(s.error);
+                    if(rep.length() > 600)
+                        rep = rep.substr(0, 600) + "...";
+                    if(err.length() > 600)
+                        err = err.substr(0, 600) + "...";
+
+                    sessions.push_back([
+                        node = ws_str(info.id),
+                        node_name = ws_str(info.name),
+                        workspace_id = w_id,
+                        workspace_name = w_name,
+                        session_id = ws_str(s.taskid),
+                        title = ws_str(s.name),
+                        state = st,
+                        active = json.bool(active),
+                        role = ws_str(s.role),
+                        mode = ws_str(s.mode),
+                        origin = ws_str(s.origin),
+                        token_usage = std.int(s.token_usage),
+                        last_update_ms = std.int(s.last_update_ms),
+                        report = rep,
+                        error = err,
+                    ]);
+                }
+            }
+        }
+
+        return [
+            ok = json.bool(true),
+            count = sessions.size(),
+            sessions = sessions,
+            unavailable = unavailable,
+        ];
+    }
+
+    tool_inspect_session(workspace_id, args) {
+        node_token = ws_str(args.node).strip();
+        sid = ws_str(args.session_id).strip();
+
+        if(!sid) {
+            return [
+                ok = false,
+                error = "Missing 'session_id': no session was inspected.",
+                hint = "Get a session_id from list_sessions.",
+            ];
+        }
+
+        info = resolve_node(workspace_id, node_token);
+        if(!info) {
+            return [
+                ok = false,
+                error = "Unknown node '" + node_token + "' in this group.",
+                known_nodes = meta_known_nodes(nodes(workspace_id)),
+                hint = "Use get_nodes to see the group's nodes.",
+            ];
+        }
+
+        if(!(info.online ? true : false)) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' (" + ws_str(info.id) + ") is offline: its session cannot be inspected right now.",
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        max_bytes = META_SESSION_HISTORY_MAX_BYTES;
+        if(!std.is_none(args.max_history_bytes)) {
+            max_bytes = std.int(args.max_history_bytes);
+            if(max_bytes <= 0)
+                max_bytes = META_SESSION_HISTORY_MAX_BYTES;
+            if(max_bytes > 200000)
+                max_bytes = 200000;
+        }
+
+        query = [
+            history_max_bytes = std.string(max_bytes),
+            history_view = "web",
+        ];
+
+        r = node_call(info.id, "GET", "/api/sessions/" + sid, None, query, META_SESSION_API_TIMEOUT_MS);
+        if(!r.ok) {
+            return [
+                ok = false,
+                error = "Session '" + sid + "' on '" + ws_str(info.name) + "' could not be inspected: " + (r.error ? r.error : "the node did not answer"),
+                status_code = std.int(r.status_code),
+                node = ws_str(info.id),
+                node_name = ws_str(info.name),
+                session_id = sid,
+            ];
+        }
+
+        data = std.is_json(r.data) ? r.data.copy() : [];
+        data.ok = json.bool(true);
+        data.node = ws_str(info.id);
+        data.node_name = ws_str(info.name);
+        data.note = "chat_history is the newest slice (history_max_bytes, web view: long texts clipped, images dropped) of the session's transcript; report/error are the terminal result of the last turn.";
+        return data;
+    }
+
+    tool_start_session(workspace_id, args) {
+        node_token = ws_str(args.node).strip();
+        prompt = ws_str(args.prompt).strip();
+
+        if(!prompt) {
+            return [
+                ok = false,
+                error = "Missing 'prompt': no session was started.",
+                hint = "Give the instruction for the new session in 'prompt'.",
+            ];
+        }
+
+        info = resolve_node(workspace_id, node_token);
+        if(!info) {
+            return [
+                ok = false,
+                error = "Unknown node '" + node_token + "' in this group.",
+                known_nodes = meta_known_nodes(nodes(workspace_id)),
+                hint = "Use get_nodes to see the group's nodes and pick one.",
+            ];
+        }
+
+        if(!(info.online ? true : false)) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' (" + ws_str(info.id) + ") is offline: no session was started.",
+                node = ws_str(info.id),
+                hint = "Wait until it is online again (get_nodes shows online).",
+            ];
+        }
+
+        ws_token = ws_str(args.workspace).strip();
+        ws = resolve_workspace_live(info, ws_token);
+        if(!ws) {
+            wslist = std.is_list(info.workspaces) ? info.workspaces : [];
+            ws_options = [];
+            for(w : wslist)
+                ws_options.push_back([id = ws_str(w.id), name = ws_str(w.name)]);
+            return [
+                ok = false,
+                error = "Unknown workspace '" + ws_token + "' on node '" + ws_str(info.name) + "'.",
+                workspaces = ws_options,
+                hint = "Give a workspace id or name from get_nodes; empty means the node's General workspace.",
+            ];
+        }
+
+        title = ws_str(args.title).strip();
+        mode = ws_str(args.mode, "normal").lowercase();
+        if(mode != "goal")
+            mode = "normal";
+        effort = ws_str(args.reasoning_effort, "medium").lowercase();
+        if(effort != "low" && effort != "medium" && effort != "high")
+            effort = "medium";
+
+        body = [
+            prompt = prompt,
+            mode = mode,
+            reasoning_effort = effort,
+            role = "adaptive",
+        ];
+        if(title)
+            body.title = title;
+
+        r = node_call(info.id, "POST", "/api/workspaces/" + ws.id + "/sessions", body, None, META_CALL_API_TIMEOUT_MS);
+        if(!r.ok) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' refused the session: " + (r.error ? r.error : "the call failed"),
+                status_code = std.int(r.status_code),
+                node = ws_str(info.id),
+                workspace = ws.id,
+            ];
+        }
+
+        sess = std.is_json(r.data) ? r.data : [];
+        return [
+            ok = json.bool(true),
+            node = ws_str(info.id),
+            node_name = ws_str(info.name),
+            workspace_id = ws.id,
+            workspace_name = ws.name,
+            session_id = ws_str(sess.id),
+            title = ws_str(sess.title),
+            status = ws_str(sess.status),
+            mode = ws_str(sess.mode),
+            note = "The session is spawned and runs independently; the work is not done when this call returns. List or inspect the node's sessions to follow it.",
+        ];
+    }
+
+    tool_continue_session(workspace_id, args) {
+        node_token = ws_str(args.node).strip();
+        sid = ws_str(args.session_id).strip();
+        message = ws_str(args.message).strip();
+
+        if(!sid) {
+            return [
+                ok = false,
+                error = "Missing 'session_id': no message was delivered.",
+                hint = "Get a session_id from list_sessions.",
+            ];
+        }
+        if(!message) {
+            return [
+                ok = false,
+                error = "Missing 'message': no message was delivered.",
+                hint = "Give the text to send into the session's conversation.",
+            ];
+        }
+
+        info = resolve_node(workspace_id, node_token);
+        if(!info) {
+            return [
+                ok = false,
+                error = "Unknown node '" + node_token + "' in this group.",
+                known_nodes = meta_known_nodes(nodes(workspace_id)),
+                hint = "Use get_nodes to see the group's nodes.",
+            ];
+        }
+
+        if(!(info.online ? true : false)) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' (" + ws_str(info.id) + ") is offline: the message was not delivered.",
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        r = node_call(info.id, "POST", "/api/sessions/" + sid + "/prompt", [prompt = message], None, META_CALL_API_TIMEOUT_MS);
+        if(!r.ok) {
+            return [
+                ok = false,
+                error = "The message was NOT delivered: " + (r.error ? r.error : "the node did not answer"),
+                status_code = std.int(r.status_code),
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        data = std.is_json(r.data) ? r.data : [];
+        return [
+            ok = json.bool(true),
+            node = ws_str(info.id),
+            session_id = sid,
+            status = ws_str(data.status),
+            note = "The message is in the session's conversation. It runs (or continues) the session in the background; check it with inspect_session / list_sessions.",
+        ];
+    }
+
+    tool_stop_session(workspace_id, args) {
+        node_token = ws_str(args.node).strip();
+        sid = ws_str(args.session_id).strip();
+
+        if(!sid) {
+            return [
+                ok = false,
+                error = "Missing 'session_id': no session was stopped.",
+                hint = "Get a session_id from list_sessions.",
+            ];
+        }
+
+        info = resolve_node(workspace_id, node_token);
+        if(!info) {
+            return [
+                ok = false,
+                error = "Unknown node '" + node_token + "' in this group.",
+                known_nodes = meta_known_nodes(nodes(workspace_id)),
+                hint = "Use get_nodes to see the group's nodes.",
+            ];
+        }
+
+        if(!(info.online ? true : false)) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' (" + ws_str(info.id) + ") is offline: the stop could not be delivered.",
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        r = node_call(info.id, "POST", "/api/sessions/" + sid + "/stop", None, None, META_CALL_API_TIMEOUT_MS);
+        if(!r.ok) {
+            return [
+                ok = false,
+                error = "The session was NOT confirmed stopped: " + (r.error ? r.error : "the node did not answer"),
+                status_code = std.int(r.status_code),
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        return [
+            ok = json.bool(true),
+            node = ws_str(info.id),
+            session_id = sid,
+            state = "stopped",
+        ];
+    }
+
+    tool_delete_session(workspace_id, args) {
+        node_token = ws_str(args.node).strip();
+        sid = ws_str(args.session_id).strip();
+
+        if(!sid) {
+            return [
+                ok = false,
+                error = "Missing 'session_id': no session was deleted.",
+                hint = "Get a session_id from list_sessions.",
+            ];
+        }
+
+        info = resolve_node(workspace_id, node_token);
+        if(!info) {
+            return [
+                ok = false,
+                error = "Unknown node '" + node_token + "' in this group.",
+                known_nodes = meta_known_nodes(nodes(workspace_id)),
+                hint = "Use get_nodes to see the group's nodes.",
+            ];
+        }
+
+        if(!(info.online ? true : false)) {
+            return [
+                ok = false,
+                error = "The node '" + ws_str(info.name) + "' (" + ws_str(info.id) + ") is offline: the session was not deleted.",
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        r = node_call(info.id, "DELETE", "/api/sessions/" + sid, None, None, META_CALL_API_TIMEOUT_MS);
+        if(!r.ok) {
+            return [
+                ok = false,
+                error = "The session was NOT deleted: " + (r.error ? r.error : "the node did not answer"),
+                status_code = std.int(r.status_code),
+                node = ws_str(info.id),
+                session_id = sid,
+            ];
+        }
+
+        return [
+            ok = json.bool(true),
+            node = ws_str(info.id),
+            session_id = sid,
+            removed = json.bool(true),
+        ];
+    }
+
+    call(workspace_id, name, args) {
+        args = std.is_json(args) ? args : std.json();
+
+        if(name == "get_nodes")
+            return tool_get_nodes(workspace_id);
+        if(name == "list_sessions")
+            return tool_list_sessions(workspace_id, args);
+        if(name == "inspect_session")
+            return tool_inspect_session(workspace_id, args);
+        if(name == "start_session")
+            return tool_start_session(workspace_id, args);
+        if(name == "continue_session")
+            return tool_continue_session(workspace_id, args);
+        if(name == "stop_session")
+            return tool_stop_session(workspace_id, args);
+        if(name == "delete_session")
+            return tool_delete_session(workspace_id, args);
+
+        return [
+            ok = false,
+            error = "Unknown orchestrator tool '" + ws_str(name) + "'.",
+            known_tools = ["get_nodes", "list_sessions", "inspect_session", "start_session", "continue_session", "stop_session", "delete_session"],
+        ];
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  AllNodesNode — the virtual node in front of the fleet (its own registry)
+// ─────────────────────────────────────────────────────────────────────────────
+
+class AllNodesNode {
+    id = ALL_NODES_ID;
+    name = ALL_NODES_NAME;
+    kind = "node";
+    description = ALL_NODES_DESCRIPTION;
+    running = true;
+    max_workers = 1;
+    cfg = None;
+    cfg_spec = "";
+    token = "";
+    owner = None;
+    registry = None;
+    api_table = None;
+    orchestrator = None;
+    open_requests = [];     // kept for node_api host compatibility
+
+    __init__(_owner, _cfg, _cfg_spec) {
+        owner = _owner;
+        cfg = _cfg;
+        cfg_spec = ws_str(_cfg_spec);
+        running = true;
+        max_workers = 1;
+        token = "";
+        api_table = None;
+        open_requests = [];
+
+        // The orchestrator and registry exist before any persisted group goal /
+        // scheduled prompt starts a meta session: construction defers the group
+        // schedulers until the registry, orchestrator and event bridge are ready.
+        orchestrator = MetaOrchestrator(this);
+        registry = WorkspaceRegistry(cfg_spec, "", miniagent_all_nodes_root(), "", false, this, true);
+        registry.group_workspaces = true;
+        registry.manager.meta_node = this;
+
+        bridge_events();
+
+        registry.defer_schedulers = false;
+        registry.start_all_schedulers();
+    }
+
+    // Meta sessions are not the gateways' own routed tasks, but their notify /
+    // file / task_finished events must still reach the node's AI service, the
+    // web API events and the dashboard notifications of this node.
+    bridge_events() {
+        main = None;
+        try { main = owner.registry.manager; } catch(e) { main = None; }
+        if(!main)
+            return;
+
+        m = registry.manager;
+        m.add_notify_listener([main](msg) { main.notify_user(msg); });
+        m.add_file_listener([main](f) { main.file_event(f); });
+        m.add_task_finished_listener([main](task) { main.forward_task_finished(task); });
+    }
+
+    ensure_api_table(token) {
+        tok = ws_str(token);
+        if(api_table && ws_str(this.token) == tok) {
+            registry.token = tok;
+            registry.manager.token = tok;
+            return api_table;
+        }
+        api_table = None;
+        this.token = tok;
+        registry.token = tok;
+        registry.manager.token = tok;
+
+        table = ApiRouter();
+        node_api_register(table, this, cfg, 0, tok, true);
+        workspaces_api_register(table, cfg, tok, registry);
+        table.start();
+        api_table = table;
+        return api_table;
+    }
+
+    meta_call(workspace_id, name, args) {
+        return orchestrator.call(ws_str(workspace_id), ws_str(name), args);
+    }
+
+    resolve_workspace(workspace_id) {
+        wid = ws_str(workspace_id).strip();
+        if(!wid) {
+            list = [];
+            for(w : registry.list()) {
+                if(w.id != "root")
+                    list.push_back(w);
+            }
+            if(list.size() == 1)
+                return list[0];
+            return None;
+        }
+
+        w = registry.get(wid);
+        if(w)
+            return w;
+
+        want = wid.lowercase();
+        for(rec : registry.store.list()) {
+            if(rec.id != "root" && ws_str(rec.name).lowercase() == want)
+                return registry.get(rec.id);
+        }
+
+        return None;
+    }
+
+    // ── the Node host surface (node_api routes) ──────────────────────────────
+
+    add_task(name, goal, role = ALL_NODES_META_ROLE, workspace_id = "", origin = "") {
+        w = resolve_workspace(workspace_id);
+        if(!w)
+            return [ok = false, error = "unknown node group workspace '" + ws_str(workspace_id) + "'"];
+        role = ws_str(role);
+        if(!role || (role == "adaptive" && w.session_role == WS_META_ROLE))
+            role = w.session_role ? w.session_role : ALL_NODES_META_ROLE;
+        taskid = w.add_task(name, goal, role, origin);
+        if(!taskid)
+            return [ok = false, error = "the node group workspace '" + ws_str(w.name) + "' could not start a session"];
+        return taskid;
+    }
+
+    inspect_task(taskid) {
+        info = registry.manager.inspect_task(ws_str(taskid));
+        if(std.is_json(info) && info.ok)
+            return info;
+        return "Not found.";
+    }
+
+    update_task(taskid, message) {
+        res = registry.manager.send_prompt(ws_str(taskid), ws_str(message));
+        return res.ok ? true : false;
+    }
+
+    stop_task(taskid) {
+        return registry.manager.stop_session(ws_str(taskid));
+    }
+
+    get_overview() {
+        active_tasks = [];
+        tasks_scheduled = [];
+        tasks_finished = [];
+        tasks_failed = [];
+
+        for(w : registry.list()) {
+            if(w.id == "root")
+                continue;
+
+            ov = w.get_overview();
+
+            for(t : ov.tasks) {
+                t.workspace_id = w.id;
+                active_tasks.push_back(t);
+            }
+            for(t : ov.tasks_scheduled) {
+                t.workspace_id = w.id;
+                tasks_scheduled.push_back(t);
+            }
+            for(t : ov.tasks_finished) {
+                t.workspace_id = w.id;
+                tasks_finished.push_back(t);
+            }
+            for(t : ov.tasks_failed) {
+                t.workspace_id = w.id;
+                tasks_failed.push_back(t);
+            }
+        }
+
+        return [
+            tasks = active_tasks,
+            tasks_scheduled = tasks_scheduled,
+            tasks_finished = tasks_finished,
+            tasks_failed = tasks_failed,
+        ];
+    }
+
+    tasks() {
+        ov = get_overview();
+        out = [];
+        for(t : ov.tasks)
+            out.push_back(t);
+        for(t : ov.tasks_scheduled)
+            out.push_back(t);
+        for(t : ov.tasks_finished)
+            out.push_back(t);
+        for(t : ov.tasks_failed)
+            out.push_back(t);
+        return out;
+    }
+
+    request(prompt, on_finish = None, on_action = None, workspace_id = "") {
+        result = None;
+        w = resolve_workspace(workspace_id);
+
+        if(!w) {
+            result = node_request_result(false, "Unknown node group workspace '" + ws_str(workspace_id) + "'.", "unknown workspace");
+        } else {
+            res = registry.manager.create_session(w.id, "", "normal", ws_str(prompt), w.session_role, "medium", "net");
+            if(!res.ok) {
+                why = ws_str(res.error, "the session could not be started");
+                result = node_request_result(false, "The request could not be started: " + why, why, "", w.id);
+            } else {
+                sid = ws_str(res.session.id);
+                open_requests.push_back(sid);
+                last_seq = 0;
+
+                for(this.running) {
+                    s = registry.manager.get_session(sid);
+                    if(!s)
+                        break;
+                    if(on_action) {
+                        for(e : registry.manager.session_events(sid)) {
+                            if(e.seq <= last_seq)
+                                continue;
+                            last_seq = e.seq;
+                            if(e.type == "delta" && std.is_json(e.action)) {
+                                try { on_action(e.action); } catch(err) {}
+                            }
+                        }
+                    }
+                    if(s.status == "done" || s.status == "failed" || s.status == "question" || s.status == "stopped")
+                        break;
+                    std.sleep(NODE_REQUEST_POLL_MS);
+                }
+
+                for(i = 0; i < open_requests.size(); i++) {
+                    if(open_requests[i] == sid) {
+                        open_requests.erase(i);
+                        break;
+                    }
+                }
+
+                s = registry.manager.get_session(sid);
+                if(!s) {
+                    result = node_request_result(false, "The session of the request is gone.", "session deleted", sid, w.id, "lost");
+                } else {
+                    state = registry.manager.host_state(s.status);
+                    report = std.string(s.report ?? "");
+                    ok = s.status == "done" || s.status == "question";
+                    if(!report)
+                        report = ok ? "The task ended without a report." : "The task ended without a report (" + state + ").";
+                    result = node_request_result(ok, report, ok ? "" : std.string(s.error ? s.error : report), sid, w.id, state);
+                    result.stopped = s.status == "stopped";
+                }
+            }
+        }
+
+        if(on_finish) {
+            try { on_finish(result); } catch(e) { std.error("[all-nodes] request finish callback failed: ", e); }
+        }
+        return result;
+    }
+
+    requests_active() {
+        return open_requests.size();
+    }
+
+    update_request(message) {
+        if(!open_requests.size())
+            return false;
+        return update_task(open_requests[open_requests.size() - 1], message);
+    }
+
+    stop_request() {
+        if(!open_requests.size())
+            return false;
+        return stop_task(open_requests[open_requests.size() - 1]);
+    }
+
+    notify_user(msg) {
+        return registry.manager.notify_user(msg);
+    }
+
+    add_notify_listener(cb) {
+        return registry.manager.add_notify_listener(cb);
+    }
+
+    add_file_listener(cb) {
+        return registry.manager.add_file_listener(cb);
+    }
+
+    add_task_finished_listener(cb, owner = "") {
+        return registry.manager.add_task_finished_listener(cb, owner);
+    }
+
+    remove_task_finished_listener(owner) {
+        return registry.manager.remove_task_finished_listener(owner);
+    }
+
+    share_file(path, caption = "") {
+        return registry.manager.share_file(path, caption);
+    }
+
+    // The fixed first row of GET /api/nodes.
+    summary() {
+        count = 0;
+        for(w : registry.list())
+            if(w.id != "root")
+                count++;
+
+        active = 0;
+        try { active = registry.manager.active_count(); } catch(e) { active = 0; }
+
+        return [
+            id = id,
+            name = name,
+            kind = "node",
+            all_nodes = json.bool(true),
+            local = json.bool(false),
+            online = json.bool(running ? true : false),
+            ip = "",
+            description = description,
+            model = "",
+            busy = json.bool(active > 0),
+            tasks_running = active,
+            goals = json.bool(true),
+            api = json.bool(true),
+            workspaces = count,
+        ];
+    }
+
+    stop() {
+        running = false;
+        if(registry) {
+            try { registry.stop(); } catch(e) {}
+            registry = None;
+        }
+        api_table = None;
+        orchestrator = None;
+        return true;
+    }
+}

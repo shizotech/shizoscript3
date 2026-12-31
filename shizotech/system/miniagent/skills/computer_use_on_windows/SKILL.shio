@@ -1,589 +1,838 @@
+// ═════════════════════════════════════════════════════════════════════════════
+// computer_use_on_windows / SKILL.shio
+//
+// Non-PTC harness tool layer for the DeepSeek Computer Use schema.
+//
+// This harness cannot execute arbitrary TypeScript (cua_run_code), so it exposes
+// the official discrete alternative:
+//
+//   computer_action(action, x, y, end_x, end_y, text, scroll_delta_y)
+//
+// The harness also exposes desktop_zoom: crop the latest raw screenshot with
+// normalized corners, enlarge the crop to the active vision budget and deliver
+// the zoomed image. Following computer_action calls use this crop as their
+// coordinate view until desktop_state resets the full monitor.
+//
+// Coordinates are normalized integers [0, 999] over the latest visual
+// observation, [0,0] top-left and [999,999] bottom-right. The screenshot is
+// captured and preprocessed through vision_resize.shio before it is sent to the
+// model, so the exact sent image dimensions are known. Normalized coordinates
+// map linearly to the current view rectangle even when the vision encoder
+// resizes; models that emit absolute pixels (relative: false) are tolerated as
+// a compatibility path when a coordinate exceeds 999 and are mapped through
+// sent -> physical.
+// ═════════════════════════════════════════════════════════════════════════════
 
-import tempfile;
+#include "vision_resize"
 
-//This is specifically for qwen models
-output_format = R"(
-Output the result(s) in the following JSON format and write nothing else:
-All coordinates are normalized to 0-1000 relative to the screenshot (0,0 is the
-top-left corner, 1000,1000 the bottom-right corner):
-```json
-[
-  {"bbox_2d": [x1, y1, x2, y2], "label": "type_of_component", "sub_label": "Reference_designator"},
-  ...
-]
-```
-)";
+// Geometry of the last screenshot delivered to the model. mouse coordinates are
+// virtual-screen coordinates; the bitmap is monitor-local, so the captured
+// monitor's origin has to be added back.
+last_screen_x = 0;
+last_screen_y = 0;
+last_screen_w = 0;    // physical monitor width (W_screen)
+last_screen_h = 0;    // physical monitor height (H_screen)
+last_view_x = 0;      // current visual view rectangle in monitor-local raw pixels
+last_view_y = 0;
+last_view_w = 0;
+last_view_h = 0;
+last_sent_w = 0;      // width of the exact image sent to the model (W_img)
+last_sent_h = 0;      // height of the exact image sent to the model (H_img)
+last_visual_tokens = 0;
+last_vision_strategy = "";
+last_image_ready = false;
+last_policy = [];
 
-//The monitor whose screenshot the model last saw (win32.screenshot captures
-//the monitor under the cursor). The bitmap is monitor-local, while mouse
-//coordinates are virtual-screen coordinates, so a non-primary monitor's
-//origin has to be added back.
-screenshot_x = 0;
-screenshot_y = 0;
-screenshot_w = 0;
-screenshot_h = 0;
-
-//True when a box/point uses screenshot pixels instead of the normalized 0-1000
-//coordinates qwen returns. Being liberal here is harmless: all normalized
-//coordinates are <= 1000, so anything larger can only be a pixel value.
-is_pixel_coordinates(v) {
-	if(!v)
-		return false;
-	for(i = 0; i < v.size(); i++) {
-		if(v[i] > 1000 || v[i] < 0)
-			return true;
-	}
-	return false;
+get_screenshot()
+{
+	return std.local_app_data("shizotech", "miniagent") + "/screenshot.bmp";
 }
 
-transform_bbox(img, bbox) {
-	if(is_pixel_coordinates(bbox))
-		return [bbox[0], bbox[1], bbox[2], bbox[3]];
-	x1 = bbox[0] / 1000.0 * img.width();
-	x2 = bbox[2] / 1000.0 * img.width();
-	y1 = bbox[1] / 1000.0 * img.height();
-	y2 = bbox[3] / 1000.0 * img.height();	
-	return [x1,y1,x2,y2];
-}
-
-//Remember the monitor captured by win32.screenshot() (the one under the
-//cursor at capture time), in physical screen pixels. With one monitor this is
-//just 0,0 and the monitor size; with several monitors it is the offset the
-//monitor-local screenshot coordinates have to be translated by.
-remember_screenshot_monitor() {
-	screenshot_x = 0;
-	screenshot_y = 0;
-	screenshot_w = 0;
-	screenshot_h = 0;
-
+// The monitor captured by win32.screenshot(): we pick the monitor under the
+// cursor first and pass its explicit index, so the geometry stays consistent
+// even if the cursor is moved between the two calls.
+select_capture_monitor()
+{
 	try {
 		mons = win32.monitors();
-		for(i = 0; i < mons.size(); i++) {
-			m = mons[i];
-			if(m.under_cursor) {
-				screenshot_x = m.x;
-				screenshot_y = m.y;
-				screenshot_w = m.width;
-				screenshot_h = m.height;
-				return;
+		if(std.is_list(mons))
+		{
+			for(i = 0; i < mons.size(); i++)
+			{
+				m = mons[i];
+				if(m.under_cursor)
+					return [index = std.int(m.index), monitor = m];
 			}
-		}
-		if(mons.size() > 0) {
-			m = mons[0];
-			screenshot_x = m.x;
-			screenshot_y = m.y;
-			screenshot_w = m.width;
-			screenshot_h = m.height;
+			if(mons.size() > 0)
+				return [index = std.int(mons[0].index), monitor = mons[0]];
 		}
 	}
-	catch(e) {
-		std.print(e);
-	}
+	catch(e) {}
+
+	return [index = -1, monitor = None];
 }
 
-get_screenshot() {
-	path = std.local_app_data("shizotech", "miniagent") + "/screenshot.bmp";
-	std.print(path);
-	fileio.mkdir(fileio.file_dir(path));
-	return path;
+reset_screenshot_state()
+{
+	last_screen_x = 0;
+	last_screen_y = 0;
+	last_screen_w = 0;
+	last_screen_h = 0;
+	last_view_x = 0;
+	last_view_y = 0;
+	last_view_w = 0;
+	last_view_h = 0;
+	last_sent_w = 0;
+	last_sent_h = 0;
+	last_visual_tokens = 0;
+	last_vision_strategy = "";
+	last_image_ready = false;
+	last_policy = [];
 }
 
-take_screenshot() {
-	try {
-		path = get_screenshot();
-		shot = win32.screenshot(path);
-		if(!shot)
-			return;
+// Capture the current monitor as a bitmap and remember its physical screen
+// rectangle. The JPEG/PNG image subsequently sent has the resized dimensions.
+capture_raw_screenshot()
+{
+	reset_screenshot_state();
 
-		//find the captured monitor before the cursor moves (default monitor is
-		//the one under the cursor)
-		remember_screenshot_monitor();
-
-		tmp = bitmap.load(path);
-		if(!tmp)
-			return;
-
-		cs = win32.cursor_pos();
-		if(cs)
-			tmp.draw_circle(cs.x - screenshot_x, cs.y - screenshot_y, 10, bitmap.rgb(255, 0, 0));
-		tmp.save(path);
-	}
-	catch(e) {
-		std.print(e);
-	}
-}
-
-//Make sure the geometry belongs to the screenshot file on disk. A screenshot
-//that predates this module load (or lacks recorded geometry) falls back to the
-//bitmap size and the monitor under the cursor.
-ensure_screenshot_geometry() {
+	info = select_capture_monitor();
 	path = get_screenshot();
 
-	if(screenshot_w > 0 && screenshot_h > 0) {
-		bmp = bitmap.load(path);
-		if(bmp && bmp.width() == screenshot_w && bmp.height() == screenshot_h)
-			return true;
-		screenshot_x = 0;
-		screenshot_y = 0;
-		screenshot_w = 0;
-		screenshot_h = 0;
+	try {
+		fileio.mkdir(fileio.file_dir(path));
 	}
+	catch(e) {}
 
-	if(!fileio.exists(path))
-		take_screenshot();
-
-	if(screenshot_w > 0 && screenshot_h > 0)
-		return true;
+	// win32.screenshot includes the taskbar (full monitor rectangle) and the
+	// cursor; the model sees the same pointer position the user sees.
+	shot = win32.screenshot(path, 1, 1, info.index);
+	if(!shot)
+		return None;
 
 	bmp = bitmap.load(path);
 	if(!bmp)
+		return None;
+
+	mon = info.monitor;
+	if(mon)
+	{
+		last_screen_x = std.int(mon.x);
+		last_screen_y = std.int(mon.y);
+	}
+
+	last_screen_w = std.int(bmp.width());
+	last_screen_h = std.int(bmp.height());
+	last_view_x = 0;
+	last_view_y = 0;
+	last_view_w = last_screen_w;
+	last_view_h = last_screen_h;
+
+	return bmp;
+}
+
+// Capture + preprocess + encode the next screenshot for the model. Updates the
+// mapping contract (physical origin/size and exact sent image size).
+prepare_screenshot(agt)
+{
+	bmp = capture_raw_screenshot();
+	if(!bmp)
+		return None;
+
+	policy = vision_policy_for(agt);
+	plan = vision_preprocess_bitmap(bmp, policy);
+	jpeg = vision_encode_jpeg(bmp, std.int(policy.encode_quality ?? 90));
+
+	if(!jpeg)
+		return None;
+
+	last_sent_w = std.int(bmp.width());
+	last_sent_h = std.int(bmp.height());
+	last_visual_tokens = std.int(plan.tokens);
+	last_vision_strategy = std.string(plan.strategy ?? policy.strategy ?? "none");
+	last_image_ready = true;
+	last_policy = policy;
+
+	return [
+		image = jpeg,
+		image_type = "jpeg",
+		raw_w = last_screen_w,
+		raw_h = last_screen_h,
+		width = last_sent_w,
+		height = last_sent_h,
+		tokens = last_visual_tokens,
+		strategy = last_vision_strategy,
+		resized = plan.resized,
+	];
+}
+
+// Test helper: install a screenshot geometry contract without touching Win32.
+remember_screenshot_geometry(screen_x, screen_y, screen_w, screen_h, sent_w, sent_h)
+{
+	last_screen_x = std.int(screen_x);
+	last_screen_y = std.int(screen_y);
+	last_screen_w = std.int(screen_w);
+	last_screen_h = std.int(screen_h);
+	last_view_x = 0;
+	last_view_y = 0;
+	last_view_w = last_screen_w;
+	last_view_h = last_screen_h;
+	last_sent_w = std.int(sent_w);
+	last_sent_h = std.int(sent_h);
+	last_image_ready = (last_screen_w > 0 && last_screen_h > 0 && last_sent_w > 0 && last_sent_h > 0);
+	last_policy = [];
+}
+
+// Test helper: install an arbitrary view (e.g. a zoom crop) inside the monitor
+// raw screenshot without touching Win32.
+remember_zoom_geometry(screen_x, screen_y, screen_w, screen_h, view_x, view_y, view_w, view_h, sent_w, sent_h)
+{
+	last_screen_x = std.int(screen_x);
+	last_screen_y = std.int(screen_y);
+	last_screen_w = std.int(screen_w);
+	last_screen_h = std.int(screen_h);
+	last_view_x = std.int(view_x);
+	last_view_y = std.int(view_y);
+	last_view_w = std.int(view_w);
+	last_view_h = std.int(view_h);
+	last_sent_w = std.int(sent_w);
+	last_sent_h = std.int(sent_h);
+
+	last_image_ready = (
+		last_screen_w > 0 && last_screen_h > 0
+		&& last_view_x >= 0 && last_view_y >= 0
+		&& last_view_w > 0 && last_view_h > 0
+		&& last_view_x + last_view_w <= last_screen_w
+		&& last_view_y + last_view_h <= last_screen_h
+		&& last_sent_w > 0 && last_sent_h > 0
+	);
+	last_policy = [];
+}
+
+// Clamp a point given in current-view-local physical pixels to the current view
+// and translate it to virtual-screen coordinates.
+clamp_screen_point(px, py)
+{
+	if(px < 0) px = 0;
+	if(py < 0) py = 0;
+	if(px >= last_view_w && last_view_w > 0) px = last_view_w - 1;
+	if(py >= last_view_h && last_view_h > 0) py = last_view_h - 1;
+
+	return [last_screen_x + last_view_x + px, last_screen_y + last_view_y + py];
+}
+
+// Normalized [0, 999] coordinates relative to the current view (full screenshot
+// or zoom crop): x_real = view_x + round((x / 999) * view_w). This is
+// independent of W_img, the resized image the vision encoder actually receives.
+normalized_to_screen(x, y)
+{
+	if(!last_image_ready || last_view_w <= 0 || last_view_h <= 0 || last_sent_w <= 0 || last_sent_h <= 0)
+		return None;
+
+	nx = std.int(x);
+	ny = std.int(y);
+	if(nx < 0) nx = 0;
+	if(ny < 0) ny = 0;
+	if(nx > 999) nx = 999;
+	if(ny > 999) ny = 999;
+
+	px = std.int(math.round(std.float(nx) / 999.0 * std.float(last_view_w)));
+	py = std.int(math.round(std.float(ny) / 999.0 * std.float(last_view_h)));
+
+	return clamp_screen_point(px, py);
+}
+
+// Absolute pixels in the last image sent to the model (relative: false):
+// x_real = view_x + round(x * (view_w / sent_w)), with W_img = last_sent_w.
+absolute_to_screen(x, y)
+{
+	if(!last_image_ready || last_view_w <= 0 || last_view_h <= 0 || last_sent_w <= 0 || last_sent_h <= 0)
+		return None;
+
+	px = std.int(math.round(std.float(std.int(x)) * std.float(last_view_w) / std.float(last_sent_w)));
+	py = std.int(math.round(std.float(std.int(y)) * std.float(last_view_h) / std.float(last_sent_h)));
+
+	return clamp_screen_point(px, py);
+}
+
+// A normalized coordinate is 0..999. Values outside that range indicate a model
+// emitting absolute pixels in the sent image (relative: false compatibility).
+is_pixel_coordinates(x, y, end_x = None, end_y = None)
+{
+	xi = std.int(x);
+	yi = std.int(y);
+	if(xi < 0 || xi > 999 || yi < 0 || yi > 999)
+		return true;
+
+	if(!std.is_none(end_x) && (std.int(end_x) < 0 || std.int(end_x) > 999))
+		return true;
+	if(!std.is_none(end_y) && (std.int(end_y) < 0 || std.int(end_y) > 999))
+		return true;
+
+	return false;
+}
+
+clamp_int(v, lo, hi)
+{
+	if(v < lo) return lo;
+	if(v > hi) return hi;
+	return v;
+}
+
+// Map a normalized zoom rectangle [x1,y1,x2,y2] (or absolute pixel corners in
+// the latest delivered image when any corner falls outside 0..999) to the raw
+// monitor-local crop rectangle. The region is relative to the current view, so
+// zooming a zoomed view nests correctly. Returns None for empty/out-of-range
+// screens or zero-area selections.
+zoom_region_rect(x1, y1, x2, y2)
+{
+	if(std.is_none(x1) || std.is_none(y1) || std.is_none(x2) || std.is_none(y2))
+		return None;
+	if(!last_image_ready || last_view_w <= 0 || last_view_h <= 0)
+		return None;
+
+	ix1 = std.int(x1);
+	iy1 = std.int(y1);
+	ix2 = std.int(x2);
+	iy2 = std.int(y2);
+	pixels = is_pixel_coordinates(ix1, iy1, ix2, iy2);
+
+	lx1 = 0;
+	ly1 = 0;
+	lx2 = 0;
+	ly2 = 0;
+
+	if(pixels)
+	{
+		if(last_sent_w <= 0 || last_sent_h <= 0)
+			return None;
+
+		lx1 = std.int(math.round(std.float(ix1) * std.float(last_view_w) / std.float(last_sent_w)));
+		ly1 = std.int(math.round(std.float(iy1) * std.float(last_view_h) / std.float(last_sent_h)));
+		lx2 = std.int(math.round(std.float(ix2) * std.float(last_view_w) / std.float(last_sent_w)));
+		ly2 = std.int(math.round(std.float(iy2) * std.float(last_view_h) / std.float(last_sent_h)));
+	}
+	else
+	{
+		nx1 = clamp_int(ix1, 0, 999);
+		ny1 = clamp_int(iy1, 0, 999);
+		nx2 = clamp_int(ix2, 0, 999);
+		ny2 = clamp_int(iy2, 0, 999);
+
+		lx1 = std.int(math.round(std.float(nx1) / 999.0 * std.float(last_view_w)));
+		ly1 = std.int(math.round(std.float(ny1) / 999.0 * std.float(last_view_h)));
+		lx2 = std.int(math.round(std.float(nx2) / 999.0 * std.float(last_view_w)));
+		ly2 = std.int(math.round(std.float(ny2) / 999.0 * std.float(last_view_h)));
+	}
+
+	lx1 = clamp_int(lx1, 0, last_view_w);
+	ly1 = clamp_int(ly1, 0, last_view_h);
+	lx2 = clamp_int(lx2, 0, last_view_w);
+	ly2 = clamp_int(ly2, 0, last_view_h);
+
+	if(lx1 > lx2)
+	{
+		swap = lx1;
+		lx1 = lx2;
+		lx2 = swap;
+	}
+	if(ly1 > ly2)
+	{
+		swap = ly1;
+		ly1 = ly2;
+		ly2 = swap;
+	}
+	if(lx1 >= lx2 || ly1 >= ly2)
+		return None;
+
+	return [
+		x = last_view_x + lx1,
+		y = last_view_y + ly1,
+		w = lx2 - lx1,
+		h = ly2 - ly1,
+		local_x = lx1,
+		local_y = ly1,
+		mode = pixels ? "pixels" : "normalized",
+		norm_x1 = std.int(math.round(std.float(lx1) / std.float(last_view_w) * 999.0)),
+		norm_y1 = std.int(math.round(std.float(ly1) / std.float(last_view_h) * 999.0)),
+		norm_x2 = std.int(math.round(std.float(lx2) / std.float(last_view_w) * 999.0)),
+		norm_y2 = std.int(math.round(std.float(ly2) / std.float(last_view_h) * 999.0)),
+	];
+}
+
+// Map one point; absolute-pixel models are detected by the range fallback.
+coordinates_to_screen(x, y)
+{
+	if(is_pixel_coordinates(x, y))
+		return absolute_to_screen(x, y);
+
+	return normalized_to_screen(x, y);
+}
+
+// Map start and optional end in one consistent coordinate mode.
+coordinates_to_screen_pair(x, y, end_x = None, end_y = None)
+{
+	pixels = is_pixel_coordinates(x, y, end_x, end_y);
+
+	p1 = None;
+	if(pixels)
+		p1 = absolute_to_screen(x, y);
+	else
+		p1 = normalized_to_screen(x, y);
+
+	if(!p1)
+		return None;
+
+	out = [
+		mode = pixels ? "pixels" : "normalized",
+		from = [std.int(x), std.int(y)],
+		screen_from = p1,
+	];
+
+	if(!std.is_none(end_x) && !std.is_none(end_y))
+	{
+		p2 = None;
+		if(pixels)
+			p2 = absolute_to_screen(end_x, end_y);
+		else
+			p2 = normalized_to_screen(end_x, end_y);
+
+		if(!p2)
+			return None;
+		out.to = [std.int(end_x), std.int(end_y)];
+		out.screen_to = p2;
+	}
+
+	return out;
+}
+
+arg_int(args, name, default = None)
+{
+	if(!std.is_json(args) || !args.has(name) || std.is_none(args[name]))
+		return default;
+
+	return std.int(args[name]);
+}
+
+arg_value(args, name)
+{
+	if(!std.is_json(args) || !args.has(name) || std.is_none(args[name]))
+		return None;
+
+	return args[name];
+}
+
+action_has(args, name)
+{
+	return !std.is_none(arg_value(args, name));
+}
+
+action_point(args)
+{
+	if(!action_has(args, "x") || !action_has(args, "y"))
+		return None;
+
+	return [std.int(arg_value(args, "x")), std.int(arg_value(args, "y"))];
+}
+
+fail_action(error, hint = "")
+{
+	failure = [ok = false, error = error];
+	if(hint)
+		failure.hint = hint;
+	return failure;
+}
+
+move_cursor(pt)
+{
+	if(!pt)
 		return false;
 
-	screenshot_w = bmp.width();
-	screenshot_h = bmp.height();
+	return win32.set_cursor_pos(std.int(pt[0]), std.int(pt[1]));
+}
 
-	try {
-		mons = win32.monitors();
-		for(i = 0; i < mons.size(); i++) {
-			m = mons[i];
-			if(m.under_cursor) {
-				screenshot_x = m.x;
-				screenshot_y = m.y;
-				break;
-			}
-		}
-	}
-	catch(e) {
-		std.print(e);
+// Click at a mapped screen point; the cursor is moved first. Return true when
+// every Win32 event was sent.
+click_at(pt, button, double_it)
+{
+	if(!pt)
+		return false;
+
+	if(!win32.set_cursor_pos(std.int(pt[0]), std.int(pt[1])))
+		return false;
+
+	std.sleep(60);
+
+	if(double_it)
+	{
+		if(!win32.mouse_click(button, 1))
+			return false;
+		std.sleep(50);
 	}
 
+	return win32.mouse_click(button, 1);
+}
+
+focus_at(args)
+{
+	if(!action_has(args, "x") && !action_has(args, "y"))
+		return true;                 // type/key without coordinates: use current focus
+
+	if(!action_has(args, "x") || !action_has(args, "y"))
+		return false;
+
+	pt = coordinates_to_screen(std.int(arg_value(args, "x")), std.int(arg_value(args, "y")));
+	if(!pt)
+		return false;
+
+	if(!win32.set_cursor_pos(std.int(pt[0]), std.int(pt[1])))
+		return false;
+
+	std.sleep(80);
+	if(!win32.mouse_click("left", 1))
+		return false;
+
+	std.sleep(80);
 	return true;
 }
 
-//Convert the coordinates of a tool call to physical screen coordinates. Qwen
-//returns normalized 0-1000 coordinates relative to the screenshot; a few
-//models return screenshot pixels instead, which are accepted too.
-coordinates_to_screen(coords, bbox_2d = None) {
-	if(screenshot_w <= 0 || screenshot_h <= 0)
-		ensure_screenshot_geometry();
-
-	pixels = is_pixel_coordinates(coords) || (bbox_2d && is_pixel_coordinates(bbox_2d));
-	x = pixels ? coords[0] : coords[0] / 1000.0 * screenshot_w;
-	y = pixels ? coords[1] : coords[1] / 1000.0 * screenshot_h;
-
-	if(x < 0)
-		x = 0;
-	if(y < 0)
-		y = 0;
-	if(x > screenshot_w - 1)
-		x = screenshot_w - 1;
-	if(y > screenshot_h - 1)
-		y = screenshot_h - 1;
-
-	return [screenshot_x + x, screenshot_y + y];
-}
-
-//Check that a point lies in a target bounding box even if the model mixed
-//normalized 0-1000 coordinates for one and screenshot pixels for the other.
-coordinates_inside_bbox(coords, bbox) {
-	if(!coords || !bbox || coords.size() < 2 || bbox.size() < 4)
-		return false;
-
-	bp = is_pixel_coordinates(bbox);
-	cp = is_pixel_coordinates(coords);
-
-	if(bp == cp)
-		return coords[0] >= bbox[0] && coords[0] <= bbox[2] && coords[1] >= bbox[1] && coords[1] <= bbox[3];
-
-	if(screenshot_w <= 0 || screenshot_h <= 0)
-		ensure_screenshot_geometry();
-
-	bx1 = bp ? bbox[0] : bbox[0] / 1000.0 * screenshot_w;
-	bx2 = bp ? bbox[2] : bbox[2] / 1000.0 * screenshot_w;
-	by1 = bp ? bbox[1] : bbox[1] / 1000.0 * screenshot_h;
-	by2 = bp ? bbox[3] : bbox[3] / 1000.0 * screenshot_h;
-	cx = cp ? coords[0] : coords[0] / 1000.0 * screenshot_w;
-	cy = cp ? coords[1] : coords[1] / 1000.0 * screenshot_h;
-
-	return cx >= bx1 && cx <= bx2 && cy >= by1 && cy <= by2;
-}
-
-remove_screenshot() {
-	//always keep, because the mouse position tools need it
-	//fileio.remove(get_screenshot());
-}
-
-class tmp_screenshot
+scroll_by_key(delta)
 {
-	__init__() {
-		take_screenshot();
+	am = math.abs(std.float(delta));
+	repeats = std.int(am / 3.0);
+	if(repeats < 1) repeats = 1;
+	if(repeats > 10) repeats = 10;
+
+	key = delta > 0 ? "pagedown" : "pageup";
+	success = true;
+
+	for(i = 0; i < repeats; i++)
+	{
+		if(!win32.send_keys(key))
+		{
+			success = false;
+			break;
+		}
 	}
-	__deinit__() {
-		remove_screenshot();
-	}
+
+	return [ok = success, repeats = repeats, key = key];
 }
 
-debug_bbox(bbox) {
-	
-	return;
-	
-	bmp = bitmap.load(get_screenshot());
-	transformed = transform_bbox(bmp, bbox);
-	bmp = bitmap.load(get_screenshot());
-	bmp.draw_rectangle(transformed[0],transformed[1],transformed[2],transformed[3],bitmap.rgb(255, 0, 0));
-	bmp.save(std.random_hash() + ".png");
+load_raw_screenshot_bitmap()
+{
+	path = get_screenshot();
+	if(!fileio.exists(path))
+		return None;
+
+	return bitmap.load(path);
 }
 
-move_mouse(agt, args) {
-	try {
-		if(!ensure_screenshot_geometry())
-			return false;
+// Crop the latest raw monitor screenshot, enlarge the crop to the active vision
+// token budget, encode it as JPEG and update the coordinate view to the crop.
+// Returns a metadata tag (with ok=true) or a standard fail_action object.
+prepare_desktop_zoom(agt, args)
+{
+	if(!last_image_ready || last_view_w <= 0 || last_view_h <= 0 || last_screen_w <= 0 || last_screen_h <= 0)
+		return fail_action("No screenshot has been captured yet.", "Call desktop_state first and zoom a region from the delivered screenshot.");
 
-		p = coordinates_to_screen(args.coordinates, args.bbox_2d);
-		win32.set_cursor_pos(std.int(math.round(p[0])), std.int(math.round(p[1])));
-		std.sleep(200);
-		return true;
+	if(!action_has(args, "x1") || !action_has(args, "y1") || !action_has(args, "x2") || !action_has(args, "y2"))
+		return fail_action("desktop_zoom requires x1, y1, x2 and y2.", "Give normalized integer corners in 0..999 relative to the latest screenshot.");
+
+	region = zoom_region_rect(arg_value(args, "x1"), arg_value(args, "y1"), arg_value(args, "x2"), arg_value(args, "y2"));
+	if(!region)
+		return fail_action("Cannot map the zoom rectangle.", "Give a positive-area rectangle with normalized corners in 0..999 from the latest screenshot.");
+
+	source = load_raw_screenshot_bitmap();
+	if(!source)
+		return fail_action("Cannot load the latest screenshot.", "Call desktop_state and retry zoom.");
+
+	if(std.int(source.width()) != last_screen_w || std.int(source.height()) != last_screen_h)
+		return fail_action("The screenshot file does not match the recorded screenshot geometry.", "Call desktop_state to capture a fresh screenshot before zooming.");
+
+	crop = bitmap.bitmap(std.int(region.w), std.int(region.h));
+	source.copy_region(std.int(region.x), std.int(region.y), std.int(region.w), std.int(region.h), 0, 0, crop);
+
+	policy = vision_policy_for(agt);
+	plan = vision_zoom_preprocess_bitmap(crop, policy);
+	if(!plan)
+		return fail_action("Cannot preprocess the zoom crop.", "Check that the crop dimensions are inside the bitmap limit.");
+
+	jpeg = vision_encode_jpeg(crop, std.int(policy.encode_quality ?? 90));
+	if(!jpeg)
+		return fail_action("Cannot encode the zoom crop as JPEG.", "Retry the zoom.");
+
+	final_w = std.int(crop.width());
+	final_h = std.int(crop.height());
+
+	last_view_x = std.int(region.x);
+	last_view_y = std.int(region.y);
+	last_view_w = std.int(region.w);
+	last_view_h = std.int(region.h);
+	last_sent_w = final_w;
+	last_sent_h = final_h;
+	last_visual_tokens = std.int(plan.tokens ?? 0);
+	last_vision_strategy = std.string(plan.strategy ?? policy.strategy ?? "none");
+	last_image_ready = true;
+	last_policy = policy;
+
+	return [
+		ok = true,
+		image = jpeg,
+		image_type = "jpeg",
+		crop_x = std.int(region.x),
+		crop_y = std.int(region.y),
+		crop_w = std.int(region.w),
+		crop_h = std.int(region.h),
+		width = final_w,
+		height = final_h,
+		tokens = last_visual_tokens,
+		strategy = last_vision_strategy,
+		resized = plan.resized,
+		mode = region.mode,
+		norm_x1 = region.norm_x1,
+		norm_y1 = region.norm_y1,
+		norm_x2 = region.norm_x2,
+		norm_y2 = region.norm_y2,
+	];
+}
+
+// Execute one computer_action call. Returns the standard tool result JSON.
+execute_computer_action(agt, args)
+{
+	action = std.string(args.action ?? "").strip().lowercase();
+	if(!action)
+		return fail_action("Missing action parameter.", "Pass one of: left_click, right_click, double_click, move, drag, scroll, type, key_press.");
+
+	if(action == "move" || action == "left_click" || action == "right_click" || action == "double_click" ||
+	   action == "drag" || action == "scroll")
+	{
+		if(!last_image_ready)
+			return fail_action("No screenshot has been captured yet.", "Call desktop_state first and use coordinates from the delivered screenshot.");
 	}
-	catch(e) {
-		std.print(e);
-		return false;
+
+	if(action == "move")
+	{
+		start = action_point(args);
+		if(!start)
+			return fail_action("move requires x and y.", "Give normalized integers x,y in 0..999 from the last screenshot.");
+
+		pt = coordinates_to_screen(start[0], start[1]);
+		if(!pt)
+			return fail_action("Cannot map the coordinates to the screen.", "Take a new screenshot and retry.");
+
+		if(!win32.set_cursor_pos(std.int(pt[0]), std.int(pt[1])))
+			return fail_action("win32.set_cursor_pos failed.", "Check that the desktop session is unlocked.");
+
+		std.sleep(80);
+		return [ok = true, action = action, status = "Mouse moved.", screen = pt];
 	}
+
+	if(action == "left_click" || action == "right_click" || action == "double_click")
+	{
+		start = action_point(args);
+		if(!start)
+			return fail_action(action + " requires x and y.", "Give normalized integers x,y in 0..999 from the last screenshot.");
+
+		pt = coordinates_to_screen(start[0], start[1]);
+		if(!pt)
+			return fail_action("Cannot map the coordinates to the screen.", "Take a new screenshot and retry.");
+
+		button = action == "right_click" ? "right" : "left";
+		okay = click_at(pt, button, action == "double_click");
+		if(!okay)
+			return fail_action("Mouse click failed.", "Check that the desktop session is unlocked and retry.");
+
+		return [ok = true, action = action, status = "Mouse event was sent.", screen = pt];
+	}
+
+	if(action == "drag")
+	{
+		start = action_point(args);
+		if(!start)
+			return fail_action("drag requires x, y, end_x and end_y.", "Give normalized integers in 0..999 from the last screenshot.");
+
+		// The official schema uses end_x/end_y (separate from x/y).
+		if(!action_has(args, "end_x") || !action_has(args, "end_y"))
+			return fail_action("drag requires end_x and end_y.", "Give normalized destination coordinates in 0..999.");
+
+		ex = std.int(arg_value(args, "end_x"));
+		ey = std.int(arg_value(args, "end_y"));
+
+		pair = coordinates_to_screen_pair(start[0], start[1], ex, ey);
+		if(!pair)
+			return fail_action("Cannot map the drag coordinates to the screen.", "Take a new screenshot and retry.");
+
+		if(!win32.set_cursor_pos(std.int(pair.screen_from[0]), std.int(pair.screen_from[1])))
+			return fail_action("win32.set_cursor_pos failed at the drag start.", "Check that the desktop session is unlocked.");
+
+		std.sleep(100);
+		if(!win32.mouse_down("left"))
+			return fail_action("win32.mouse_down failed.", "Check the desktop session and retry.");
+
+		std.sleep(100);
+		if(!win32.set_cursor_pos(std.int(pair.screen_to[0]), std.int(pair.screen_to[1])))
+		{
+			win32.mouse_up("left");
+			return fail_action("win32.set_cursor_pos failed at the drag end.", "Retry the drag; the button was released.");
+		}
+
+		std.sleep(100);
+		if(!win32.mouse_up("left"))
+			return fail_action("win32.mouse_up failed.", "Retry the drag.");
+
+		return [ok = true, action = action, from = pair.from, to = pair.to, screen_from = pair.screen_from, screen_to = pair.screen_to, mode = pair.mode, status = "Mouse drag was sent."];
+	}
+
+	if(action == "scroll")
+	{
+		delta = arg_int(args, "scroll_delta_y");
+		if(std.is_none(delta) || delta == 0)
+			return fail_action("scroll requires a nonzero scroll_delta_y.", "Positive scrolls down, negative scrolls up.");
+
+		if(action_has(args, "x") || action_has(args, "y"))
+		{
+			start = action_point(args);
+			if(!start)
+				return fail_action("scroll needs both x and y or neither.", "Give a normalized point or omit both coordinates.");
+
+			pt = coordinates_to_screen(start[0], start[1]);
+			if(!pt)
+				return fail_action("Cannot map the scroll coordinates to the screen.", "Take a new screenshot and retry.");
+
+			if(!win32.set_cursor_pos(std.int(pt[0]), std.int(pt[1])))
+				return fail_action("win32.set_cursor_pos failed before scroll.", "Check that the desktop session is unlocked and retry.");
+			std.sleep(80);
+		}
+
+		// win32 has no mouse-wheel primitive in this build; PageDown/PageUp is
+		// the keyboard scroll fallback (positive delta reveals lower content).
+		sc = scroll_by_key(delta);
+		if(!sc.ok)
+			return fail_action("Keyboard scroll failed.", "Check that the desktop session is unlocked and retry.");
+
+		return [
+			ok = true,
+			action = action,
+			direction = delta > 0 ? "down" : "up",
+			repeats = sc.repeats,
+			status = "Scroll sent.",
+		];
+	}
+
+	if(action == "type" || action == "key_press")
+	{
+		text = arg_value(args, "text");
+		if(std.is_none(text) || !std.string(text))
+			return fail_action(action + " requires text.", action == "type" ? "Give the literal text to type." : "Give the key combination, e.g. 'Enter' or 'Ctrl+c'.");
+
+		if(action_has(args, "x") || action_has(args, "y"))
+		{
+			if(!last_image_ready)
+				return fail_action("No screenshot has been captured yet.", "Call desktop_state before focusing by coordinates.");
+
+			if(!focus_at(args))
+				return fail_action("Focusing the target coordinates failed.", "Check both x and y and retry with a fresh screenshot.");
+		}
+
+		if(action == "type")
+		{
+			if(!win32.type_text(std.string(text), 10))
+				return fail_action("win32.type_text failed.", "Check that the desktop session is unlocked and retry.");
+			return [ok = true, action = action, status = "Text was sent."];
+		}
+
+		if(!win32.send_keys(std.string(text)))
+			return fail_action("win32.send_keys failed: unrecognized key combination.", "Use names like 'Enter', 'Tab', 'Ctrl+c', 'Alt+F4', 'F5'.");
+
+		return [ok = true, action = action, status = "Key combination was sent."];
+	}
+
+	return fail_action("Unknown action '" + action + "'.", "Use one of: left_click, right_click, double_click, move, drag, scroll, type, key_press.");
+}
+
+build_screenshot_prompt(tag)
+{
+	abs_note = tag.resized ? "\nThe screenshot was resized on the client before transmission so the model sees exact image dimensions." : "";
+
+	return "This is the current desktop screenshot.\n" +
+		"Physical monitor pixels: " + std.string(tag.raw_w) + " x " + std.string(tag.raw_h) + ".\n" +
+		"Image delivered to the vision model: " + std.string(tag.width) + " x " + std.string(tag.height) + " (JPEG, strategy=" + std.string(tag.strategy) + ", visual_tokens=" + std.string(tag.tokens) + ")." + abs_note + "\n" +
+		"Use normalized coordinates x,y integers in [0,999] relative to THIS screenshot: [0,0] is the top-left corner and [999,999] the bottom-right corner. " +
+		"Coordinates outside 0..999 are treated as absolute pixels in the delivered image and mapped from sent -> physical dimensions. " +
+		"To inspect a small region in more detail, call desktop_zoom(x1,y1,x2,y2) with normalized corners from THIS screenshot; subsequent computer_action coordinates refer to that zoomed crop until desktop_state is called again. " +
+		"Always take a fresh desktop_state screenshot after an action before reading the result.";
+}
+
+build_zoom_prompt(tag)
+{
+	abs_note = tag.resized ? "\nThe zoom crop was resized on the client before transmission so the model sees exact image dimensions." : "";
+
+	return "This is a zoomed crop of the latest desktop screenshot.\n" +
+		"Crop in the previous visual observation: normalized rectangle [" + std.string(tag.norm_x1) + "," + std.string(tag.norm_y1) + "] to [" + std.string(tag.norm_x2) + "," + std.string(tag.norm_y2) + "] (mode=" + std.string(tag.mode) + ").\n" +
+		"Physical source rectangle in the captured monitor: " + std.string(tag.crop_w) + " x " + std.string(tag.crop_h) + " pixels at (" + std.string(tag.crop_x) + ", " + std.string(tag.crop_y) + ").\n" +
+		"Image delivered to the vision model: " + std.string(tag.width) + " x " + std.string(tag.height) + " (JPEG, strategy=" + std.string(tag.strategy) + ", visual_tokens=" + std.string(tag.tokens) + ")." + abs_note + "\n" +
+		"Use normalized coordinates x,y integers in [0,999] relative to THIS zoomed crop: [0,0] is its top-left corner and [999,999] its bottom-right corner. " +
+		"Following computer_action coordinates refer to this zoomed crop until desktop_state captures the full desktop again. " +
+		"Coordinates outside 0..999 are treated as absolute pixels in this delivered zoom image and mapped through its exact sent dimensions. " +
+		"After a computer_action, call desktop_state to see the full desktop and verify the result.";
 }
 
 add_tools(agt)
 {
 	agt.add_tool(
 		"desktop_state",
-		"Get a screenshot of the current desktop",
+		"Capture a fresh screenshot of the desktop monitor under the cursor, preprocess it for the active vision model, and deliver it as image + size metadata. Call this before any coordinate-based computer_action and after actions to verify the UI.",
 		None,
 		[](agt, args)
-		{		
-			managed tmp = tmp_screenshot();
-			scr = fileio.read_file(get_screenshot());
-			if(!scr)
-				return "Cannot take desktop screenshot.";
-			
-			res = agt.inject_visual_prompt(scr);
-			
-			remove_screenshot();
-			
-			return res;
+		{
+			tag = prepare_screenshot(agt);
+			if(!tag)
+				return fail_action("Cannot take desktop screenshot.", "Check that the desktop session is unlocked and retry.");
+
+			prompt = build_screenshot_prompt(tag);
+			res = agt.inject_visual_prompt(tag.image, tag.image_type, prompt);
+			return std.string(res ?? "") + "\nScreenshot: physical " + std.string(tag.raw_w) + "x" + std.string(tag.raw_h) + ", sent " + std.string(tag.width) + "x" + std.string(tag.height) + ", vision_tokens=" + std.string(tag.tokens) + ", strategy=" + std.string(tag.strategy) + ".";
 		}
 	);
-	
+
 	agt.add_tool(
-		"mouse_hover",
-		"Hover over an UI element.\nUse this to inspect tooltips and autocompletes.",
+		"desktop_zoom",
+		"Zoom into a rectangular region of the latest desktop screenshot and deliver a magnified crop as image + dimensions. Corners x1,y1,x2,y2 are normalized integers [0,999] relative to the latest screenshot; the crop is enlarged to the active vision token budget. Following computer_action coordinates refer to this zoomed crop until desktop_state captures the full desktop again.",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box coordinates of the target UI element with the format [x1, y1, x2, y2] (normalized 0-1000 relative to the screenshot).",
-			coordinates = "&array(int, 2, 2): Point coordinates for this action with the format [x, y] (normalized 0-1000 relative to the screenshot).",
+			x1 = "&int(0,999): Normalized left edge x1 in [0, 999] relative to the latest screenshot.",
+			y1 = "&int(0,999): Normalized top edge y1 in [0, 999] relative to the latest screenshot.",
+			x2 = "&int(0,999): Normalized right edge x2 in [0, 999] relative to the latest screenshot (greater than x1).",
+			y2 = "&int(0,999): Normalized bottom edge y2 in [0, 999] relative to the latest screenshot (greater than y1).",
+			additionalProperties = false,
 		],
 		[](agt, args)
-		{		
-			if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
-				return [
-					ok = false,
-					error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
-				];
-			}
-			
-			debug_bbox(args.bbox_2d);
-			if(!move_mouse(agt, args)) {
-				return [
-					ok = false,
-					error = "Could not move the mouse to the provided coordinates.",
-				];
-			}
-			return [
-				ok = true,
-				status = "Mouse moved.",
-			];
+		{
+			tag = prepare_desktop_zoom(agt, args);
+			if(!std.is_json(tag) || !tag.ok)
+				return tag;
+
+			prompt = build_zoom_prompt(tag);
+			res = agt.inject_visual_prompt(tag.image, tag.image_type, prompt);
+			return std.string(res ?? "") + "\nZoom: source crop " + std.string(tag.crop_w) + "x" + std.string(tag.crop_h) + " physical, sent " + std.string(tag.width) + "x" + std.string(tag.height) + ", vision_tokens=" + std.string(tag.tokens) + ", strategy=" + std.string(tag.strategy) + ", mode=" + std.string(tag.mode) + ".";
 		}
 	);
-	
+
 	agt.add_tool(
-		"mouse_click",
-		"Perform a simple click event (button down & up)",
+		"computer_action",
+		"Perform a mouse or keyboard action based on the latest screenshot. Always capture a screenshot before using coordinates. Coordinates x/y and end_x/end_y are normalized integers in [0,999] relative to the latest screenshot.",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
-			coordinates = "&array(int, 2, 2): Position the mouse before performing the action (normalized 0-1000 relative to the screenshot).",
-			button = ["left", "right", "middle"],
+			action = ["left_click", "right_click", "double_click", "move", "drag", "scroll", "type", "key_press"],
+			x = "int(0,999): Normalized X coordinate in [0, 999] (0 = left edge, 999 = right edge).",
+			y = "int(0,999): Normalized Y coordinate in [0, 999] (0 = top edge, 999 = bottom edge).",
+			end_x = "int(0,999): Normalized destination X coordinate for drag actions.",
+			end_y = "int(0,999): Normalized destination Y coordinate for drag actions.",
+			text = "string(): Text string to type (for 'type') or key combination (for 'key_press', e.g. 'Enter', 'Ctrl+c').",
+			scroll_delta_y = "int(): Vertical scroll amount (positive = down, negative = up).",
+			additionalProperties = false,
 		],
 		[](agt, args)
-		{		
-			if(args.bbox_2d && args.coordinates) {
-				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
-					return [
-						ok = false,
-						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
-					];
-				}
-			}
-			
-			debug_bbox(args.bbox_2d);
-			
-			if(args.coordinates) {
-				if(!move_mouse(agt, args)) {
-					return [
-						ok = false,
-						error = "Could not move the mouse to the provided coordinates.",
-					];
-				}
-			}
-		
-			win32.mouse_click(args.button, 1);
-			
-			return [
-				ok = true,
-				status = "Mouse event was sent.",
-			];
-		}
-	);
-	
-	agt.add_tool(
-		"mouse_double_click",
-		"Perform a simple double-click event",
-		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
-			coordinates = "&array(int, 2, 2): Position the mouse before performing the action (normalized 0-1000 relative to the screenshot).",
-		],
-		[](agt, args)
-		{		
-			if(args.bbox_2d && args.coordinates) {
-				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
-					return [
-						ok = false,
-						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
-					];
-				}
-			}
-		
-			debug_bbox(args.bbox_2d);
-		
-			if(args.coordinates) {
-				if(!move_mouse(agt, args)) {
-					return [
-						ok = false,
-						error = "Could not move the mouse to the provided coordinates.",
-					];
-				}
-			}
-		
-			win32.mouse_click("left", 1);
-			std.sleep(50);
-			win32.mouse_click("left", 1);
-			
-			return [
-				ok = true,
-				status = "Mouse event was sent.",
-			];
-		}
-	);
-	
-	agt.add_tool(
-		"mouse_drag",
-		"Perform a mouse drag action using coordinates 'from' and 'to'",
-		[
-			source = [
-				bbox_2d = "&array(int, 4, 4): Bounding box of the source UI element (normalized 0-1000 relative to the screenshot).",
-				coordinates = "&array(int, 2, 2): Point position for the start click (normalized 0-1000 relative to the screenshot).",
-			],
-			target = [
-				bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
-				coordinates = "&array(int, 2, 2): Point position for the end click (normalized 0-1000 relative to the screenshot).",
-			],
-			button = ["left", "right", "middle"],
-		],
-		[](agt, args)
-		{		
-			std.print(args);
-
-			if (!args.source.bbox_2d) {
-				return [
-					ok = false,
-					error = "You have to provide the source.bbox_2d parameter, which is the 2D bounding box of the source UI element.",
-				];
-			}
-
-			if (!args.target.bbox_2d) {
-				return [
-					ok = false,
-					error = "You have to provide the target.bbox_2d parameter, which is the 2D bounding box of the target UI element.",
-				];
-			}
-
-			if (!args.source.coordinates) {
-				return [
-					ok = false,
-					error = "You have to provide the source.coordinates parameter, which is the mouse point coordinate for the start of the drag operation.",
-				];
-			}
-
-			if (!args.target.coordinates) {
-				return [
-					ok = false,
-					error = "You have to provide the target.coordinates parameter, which is the mouse point coordinate for the end of the drag operation.",
-				];
-			}
-
-			if (!coordinates_inside_bbox(args.source.coordinates, args.source.bbox_2d)) {
-				return [
-					ok = false,
-					error = "The provided source.coordinates are not within source.bbox_2d.",
-				];
-			}
-
-			if (!coordinates_inside_bbox(args.target.coordinates, args.target.bbox_2d)) {
-				return [
-					ok = false,
-					error = "The provided target.coordinates are not within target.bbox_2d.",
-				];
-			}
-			
-			debug_bbox(args.source.bbox_2d);
-			debug_bbox(args.target.bbox_2d);
-
-			args.coordinates = args.source.coordinates;
-			args.bbox_2d = args.source.bbox_2d;
-			if(!move_mouse(agt, args)) {
-				return [
-					ok = false,
-					error = "Could not move the mouse to source.coordinates.",
-				];
-			}
-			std.sleep(500);
-			win32.mouse_down(args.button);
-
-			args.coordinates = args.target.coordinates;
-			args.bbox_2d = args.target.bbox_2d;
-			if(!move_mouse(agt, args)) {
-				win32.mouse_up(args.button);
-				return [
-					ok = false,
-					error = "Could not move the mouse to target.coordinates.",
-				];
-			}
-			std.sleep(500);
-			win32.mouse_up(args.button);
-
-			return [
-				ok = true,
-				status = "Mouse event was sent.",
-			];
-		}
-	);
-	
-	agt.add_tool(
-		"type_text",
-		"Send a string as text input.",
-		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
-			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action (normalized 0-1000 relative to the screenshot).",
-			text = "&string(): Text to perform.",
-			select_all = "&int(0,1): Send a ctrl+a before typing to erase previous values.",
-			enter = "&int(0,1): Send ENTER key after typing to submit.",
-			intention = "&string(): The intention of the current action in one sentence.",
-		],
-		[](agt, args)
-		{		
-			if(args.bbox_2d && args.coordinates) {
-				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
-					return [
-						ok = false,
-						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
-					];
-				}
-			}
-			
-			if(args.coordinates) {
-				if(!move_mouse(agt, args)) {
-					return [
-						ok = false,
-						error = "Could not move the mouse to the provided coordinates.",
-					];
-				}
-				std.sleep(100);
-				win32.mouse_click("left", 1);
-				std.sleep(100);
-			}
-			
-			if(args.select_all) {
-				win32.send_keys("ctrl+a");
-				std.sleep(250);
-			}
-		
-			win32.type_text(args.text, 25);
-			
-			if(args.enter) {
-				std.sleep(100);
-				win32.send_keys("enter");
-			}
-
-			return [
-				ok = true,
-				status = "Text was sent",
-			];
-		}
-	);
-	
-	agt.add_tool(
-		"send_keys",
-		"Send a key combination using human-readable string syntax.",
-		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
-			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action (normalized 0-1000 relative to the screenshot).",
-			combo = "&string(): Combination like 'ctrl+s', 'ctrl+shift+t', 'alt+f4', 'win+e', 'a', 'enter', 'backspace', 'f5' etc.",
-			repeat = "int(): Repeat N times (optional).",
-			intention = "&string(): The intention of the current action in one sentence.",
-		],
-		[](agt, args)
-		{	
-			if(args.bbox_2d && args.coordinates) {
-				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
-					return [
-						ok = false,
-						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
-					];
-				}
-			}
-		
-			if(args.coordinates) {
-				if(!move_mouse(agt, args)) {
-					return [
-						ok = false,
-						error = "Could not move the mouse to the provided coordinates.",
-					];
-				}
-				std.sleep(100);
-				win32.mouse_click("left", 1);
-				std.sleep(100);
-			}
-		
-			repeat = 1;
-			if(args.repeat) {
-				repeat = std.int(args.repeat);
-				if(repeat < 1)
-					repeat = 1;
-			}
-			
-			success = false;
-			for(i = 0; i < repeat; i++) {
-				success = win32.send_keys(args.combo);
-			}
-			
-			if(!std.is_none(agt.env)) {
-				agt.env.current_step.history.push_back([
-					type="action",
-					action="send_keys",
-					params = args,
-					status = "FINISHED",
-				]);
-			}	
-			
-			return [
-				ok = success,
-			];
+		{
+			return execute_computer_action(agt, args);
 		}
 	);
 }
-	

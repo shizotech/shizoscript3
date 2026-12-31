@@ -175,7 +175,7 @@ const state = {
   notifUnseen: 0,
   taskSig: '',
   dialogNode: null,          // the node of the settings dialog
-  newWs: null,               // {node, parent} of the workspace dialog
+  newWs: null,               // {node, parent, allNodes} of the workspace dialog
   share: false,              // limited invite view (#1110): only one shared workspace's chats
   shareBase: '',             // '/share/<token>'
   shareScope: null,          // GET /api/scope of the invite link
@@ -212,6 +212,14 @@ function workspaceOf(node, ws) {
   if (ws === 'node') return d.general;
   return d.byId[ws] || null;
 }
+const isGroupWs = (w) => !!w && String(w.kind || '') === 'all_nodes';
+function groupNodeNames(w) {
+  if (!isGroupWs(w)) return '';
+  return arr(w.nodes).map((id) => {
+    const n = nodeById(String(id));
+    return n ? (n.name || n.id) : String(id);
+  }).join(', ');
+}
 function sessionsOf(node, ws) {
   return nd(node).sessions.filter((s) => String(s.workspace_id) === String(ws))
     .sort((a, b) => num(b.created) - num(a.created));
@@ -237,6 +245,7 @@ async function loadNodes() {
   }
   state.nodes = arr(data.nodes).map((n) => Object.assign({}, n, {
     id: String(n.id), local: truthy(n.local), online: truthy(n.online), api: n.api == null ? true : truthy(n.api),
+    allNodes: truthy(n.all_nodes),
   }));
   state.peersRev = num(data.rev);
 
@@ -401,7 +410,7 @@ function applyLive(id, snap) {
 /* ── the tree: nodes › workspaces › sessions ── */
 function renderTree() {
   const host = $('nodeTree');
-  const online = state.nodes.filter((n) => n.online && n.kind === 'node').length;
+  const online = state.nodes.filter((n) => n.online && n.kind === 'node' && !n.allNodes).length;
   setText($('nodeCount'), state.nodes.length ? online + ' online' : '');
 
   reconcile(host, state.nodes, (n) => n.id, () => {
@@ -417,16 +426,17 @@ function renderTree() {
     box.dataset.node = n.id;
 
     const row = box.children[0];
-    const sub = !isNode ? 'gateway' : (n.model ? clip(n.model, 18) : '');
+    const sub = !isNode ? 'gateway' : (n.allNodes ? '' : (n.model ? clip(n.model, 18) : ''));
     setHtml(row,
       '<button class="tree-main" data-act="toggle-node" title="' + esc(nodeTitle(n)) + '">' +
         '<i class="fa-solid fa-chevron-right tree-caret' + (isNode ? '' : ' leaf') + '"></i>' +
         '<span class="node-dot' + (n.online ? (busy ? ' busy' : ' online') : '') + '"></span>' +
         '<span class="tree-name">' + esc(n.name || n.id) + '</span>' +
+        (n.allNodes ? '<span class="badge allnodes">all nodes</span>' : '') +
         (n.local ? '<span class="badge local">this node</span>' : '') +
         (!isNode ? '<span class="badge gateway">gateway</span>' : '') +
         (!n.online ? '<span class="badge off">offline</span>' : '') +
-        (isNode && n.online && !n.local && sub ? '<span class="tree-sub">' + esc(sub) + '</span>' : '') +
+        (isNode && n.online && !n.local && !n.allNodes && sub ? '<span class="tree-sub">' + esc(sub) + '</span>' : '') +
       '</button>' +
       (isNode && n.online ? '<span class="tree-actions">' +
         '<button class="tree-action" data-act="add-ws" title="New workspace on ' + esc(n.name) + '">' + icon('folder-plus') + '</button>' +
@@ -481,6 +491,8 @@ function renderWorkspaceList(container, nodeId, items) {
     const key = wsKey(nodeId, w.id);
     const open = state.openWs.has(key);
     const selected = state.sel.node === nodeId && state.sel.ws === w.id;
+    const group = isGroupWs(w);
+    const nodeNames = groupNodeNames(w);
     const sessions = sessionsOf(nodeId, w.id);
     const children = it.general ? [] : childWorkspaces(nodeId, w.id);
     const running = sessions.filter((s) => isGenerating(s.status)).length;
@@ -492,19 +504,20 @@ function renderWorkspaceList(container, nodeId, items) {
     row.dataset.node = nodeId;
     row.dataset.ws = w.id;
     setHtml(row,
-      '<button class="tree-main" data-act="select-ws" title="' + esc((w.description ? w.description + '\n' : '') + (w.path || '')) + '">' +
+      '<button class="tree-main" data-act="select-ws" title="' + esc((w.description ? w.description + '\n' : '') + (group ? 'Nodes: ' + nodeNames : (w.path || ''))) + '">' +
         '<i class="fa-solid fa-chevron-right tree-caret' + (sessions.length || children.length ? '' : ' leaf') + '"></i>' +
-        '<i class="fa-solid fa-' + (it.general ? 'home' : (open ? 'folder-open' : 'folder')) + ' tree-icon"></i>' +
+        '<i class="fa-solid fa-' + (group ? 'network' : (it.general ? 'home' : (open ? 'folder-open' : 'folder'))) + ' tree-icon"></i>' +
         '<span class="tree-name">' + esc(w.name || w.id) + '</span>' +
+        (group ? '<span class="badge allnodes">group</span>' : '') +
         (running ? '<span class="status-dot running" title="' + running + ' running"></span>' : '') +
         (asking ? '<span class="status-dot question" title="' + asking + ' need input"></span>' : '') +
         (sessions.length ? '<span class="tree-sub">' + sessions.length + '</span>' : '') +
       '</button>' +
       '<span class="tree-actions">' +
         '<button class="tree-action" data-act="add-session" title="New session in ' + esc(w.name) + '">' + icon('plus') + '</button>' +
-        (it.general ? '' : '<button class="tree-action" data-act="add-sub" title="New sub-workspace in ' + esc(w.name) + '">' + icon('folder-plus') + '</button>') +
+        (it.general || group ? '' : '<button class="tree-action" data-act="add-sub" title="New sub-workspace in ' + esc(w.name) + '">' + icon('folder-plus') + '</button>') +
         (it.general ? '' : '<button class="tree-action danger" data-act="del-ws" title="' +
-          (children.length ? 'Remove its sub-workspaces first' : 'Remove ' + esc(w.name) + ' from this node (its files stay on disk)') + '"' +
+          (children.length ? 'Remove its sub-workspaces first' : (group ? 'Remove the node group ' + esc(w.name) + ' (its sessions are deleted)' : 'Remove ' + esc(w.name) + ' from this node (its files stay on disk)')) + '"' +
           (children.length ? ' disabled' : '') + '>' + icon('trash') + '</button>') +
       '</span>');
 
@@ -573,7 +586,8 @@ async function selectWorkspace(nodeId, wsId, keepSession) {
   renderStats();
   renderSessionHeader();
   if (state.tab === 'tasks') loadTasks();
-  if (state.tab === 'architecture') loadArchitecture();
+  if (state.tab === 'architecture' && isGroupWs(workspaceOf(nodeId, wsId))) showTab('chat');
+  else if (state.tab === 'architecture') loadArchitecture();
 }
 
 async function selectSession(nodeId, wsId, sessionId) {
@@ -587,8 +601,14 @@ async function selectSession(nodeId, wsId, sessionId) {
 }
 
 /* ── header / stats ── */
+function syncArchitectureTab(w) {
+  const btn = document.querySelector('#tabbar [data-tab="architecture"]');
+  if (btn) btn.classList.toggle('hidden', isGroupWs(w));
+}
+
 function renderHeader() {
   if (state.view === 'globalTasks') {
+    syncArchitectureTab(null);
     setText($('breadcrumb'), 'all nodes');
     setText($('pageTitle'), 'All tasks');
     setText($('pageMeta'), 'Scheduled goals and sessions of every workspace of every online node');
@@ -597,18 +617,21 @@ function renderHeader() {
   const n = state.sel.node ? nodeById(state.sel.node) : null;
   const w = n ? workspaceOf(n.id, state.sel.ws) : null;
   if (!n || !w) {
+    syncArchitectureTab(null);
     setText($('breadcrumb'), 'nodes');
     setText($('pageTitle'), 'miniagent');
-    const online = state.nodes.filter((x) => x.online && x.kind === 'node').length;
+    const online = state.nodes.filter((x) => x.online && x.kind === 'node' && !x.allNodes).length;
     setText($('pageMeta'), state.nodes.length ? online + ' node' + (online === 1 ? '' : 's') + ' online' : '');
     return;
   }
   const d = nd(n.id);
   const parent = w.parent && String(w.parent) !== 'root' ? d.byId[w.parent] : null;
+  syncArchitectureTab(w);
   setText($('breadcrumb'), (n.name || n.id) + (parent ? ' / ' + parent.name : ''));
   setText($('pageTitle'), w.name || w.id);
   const count = sessionsOf(n.id, w.id).length;
-  setText($('pageMeta'), (w.path || '') + '  ·  ' + count + ' session' + (count === 1 ? '' : 's'));
+  const group = isGroupWs(w);
+  setText($('pageMeta'), (group ? 'group: ' + groupNodeNames(w) : (w.path || '')) + '  ·  ' + count + ' session' + (count === 1 ? '' : 's'));
 }
 
 function sumTokens(map) {
@@ -667,6 +690,10 @@ function showView(view) {
 }
 
 function showTab(tab) {
+  if (tab === 'architecture') {
+    const w = state.sel.node ? workspaceOf(state.sel.node, state.sel.ws) : null;
+    if (isGroupWs(w)) tab = 'chat';
+  }
   state.tab = tab;
   store('tab', tab);
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -1047,6 +1074,24 @@ function addNotice(text, before) {
   return appendMsg(m, before);
 }
 
+function addFileNotice(file, before) {
+  if (!file || !file.id)
+    return addNotice('sent the file ' + ((file && file.name) || '') + (file && file.caption ? ': ' + file.caption : ''), before);
+  if (!before) endRun();
+  const m = el('div', 'msg notice file-notice');
+  const label = 'sent the file ' + (file.name || '') + ' (' + fmtBytes(file.bytes) + ')' + (file.caption ? ': ' + file.caption : '');
+  m.appendChild(el('span', 'notice-text', label));
+  const btn = el('button', 'notice-download');
+  btn.type = 'button';
+  btn.dataset.act = 'download-file';
+  btn.dataset.fileId = String(file.id);
+  btn.innerHTML = icon('download') + '<span>Download</span>';
+  btn.title = 'Fetch this file freshly from the node and download it';
+  m.appendChild(btn);
+  m._item = { kind: 'notice', text: label };
+  return appendMsg(m, before);
+}
+
 /* one item of a transcript (not streamed) */
 function drawItem(it, before) {
   if (it.kind === 'user') return addUser(it.text, before);
@@ -1055,6 +1100,7 @@ function drawItem(it, before) {
   if (it.kind === 'tool') return makeTool(it, before);
   if (it.kind === 'report') return addReport(it.text, it.status, before);
   if (it.kind === 'error') return addError(it.text, before);
+  if (it.kind === 'notice' && it.id && it.name) return addFileNotice(it, before);
   if (it.kind === 'notice' || it.kind === 'milestone') return addNotice(it.text, before);
   return null;
 }
@@ -1372,7 +1418,8 @@ function streamEvent(name, raw) {
     if (state.session && data.token_usage != null) state.session.token_usage = num(data.token_usage);
     renderSessionHeader();
   } else if (name === 'file') {
-    addNotice('sent the file ' + (data.name || '') + (data.caption ? ': ' + data.caption : ''));
+    addSessionFile(data);
+    addFileNotice({ id: data.id, name: data.name || '', bytes: data.bytes || 0, caption: data.caption || '' });
   } else if (name === 'notify') {
     addNotice('notification: ' + (data.message || ''));
   } else if (name === 'error') {
@@ -1410,6 +1457,7 @@ function setSessionStatus(status) {
 function renderSessionHeader() {
   const s = state.session;
   const hasWs = !!(state.sel.node && state.sel.ws);
+  renderSessionFiles(s);
   const modeButtons = document.querySelectorAll('#modeToggle button');
   $('promptInput').disabled = !hasWs;
   $('btnSendPrompt').disabled = !hasWs;
@@ -1443,6 +1491,58 @@ function renderSessionHeader() {
   else if (String(s.status) === 'question') setText($('composerHint'), 'The agent asked a question — answer it to continue.');
   else if (s.mode === 'goal') setText($('composerHint'), 'Loop: the agent keeps working until the goal is finished or failed.');
   else setText($('composerHint'), 'Ctrl+Enter sends.');
+}
+
+/* ── files the agent sent with send_file: download fresh from the node ── */
+function addSessionFile(file) {
+  if (!state.session || !file || !file.id) return;
+  const files = arr(state.session.files).slice();
+  const id = String(file.id);
+  if (files.some((f) => f && String(f.id) === id)) return;
+  files.push({ id, name: file.name || '', bytes: num(file.bytes), caption: file.caption || '' });
+  state.session.files = files;
+  renderSessionFiles(state.session);
+}
+
+function renderSessionFiles(s) {
+  const box = $('sessionFiles');
+  if (!box) return;
+  const files = s ? arr(s.files).filter((f) => f && f.id) : [];
+  box.classList.toggle('hidden', !files.length);
+  reconcile(box, files, (f) => String(f.id), (f) => {
+    const btn = el('button', 'session-file');
+    btn.type = 'button';
+    btn.dataset.fileId = String(f.id);
+    return btn;
+  }, (btn, f) => {
+    setHtml(btn, icon('download') + '<span class="session-file-name">' + esc(f.name || 'file') + '</span>' +
+      '<span class="session-file-size">' + fmtBytes(f.bytes) + '</span>' +
+      (f.caption ? '<span class="session-file-caption">' + esc(f.caption) + '</span>' : ''));
+    btn.title = 'Download ' + (f.name || 'file') + ' freshly from the node';
+  });
+}
+
+async function downloadSessionFile(fileId) {
+  const s = state.session;
+  if (!s || !fileId) { toast('No file selected.', 'warn'); return; }
+  try {
+    const data = await api(state.sel.node).get('/api/sessions/' + enc(s.id) + '/file?id=' + enc(fileId));
+    const raw = atob(String(data.data || ''));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const blob = new Blob([bytes], { type: data.content_type || 'application/octet-stream' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = data.name || 'file';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => { link.remove(); URL.revokeObjectURL(url); }, 1000);
+    toast('Downloaded ' + (data.name || 'file') + ' (' + fmtBytes(data.bytes) + ')', 'success');
+  } catch (e) {
+    toast('Download failed: ' + (e && e.message ? e.message : e), 'warn');
+  }
 }
 
 /* ── composer attachments (#1150) ── */
@@ -1714,19 +1814,40 @@ function openWorkspaceDialog(nodeId, parentId) {
   const n = nodeById(nodeId);
   const d = nd(nodeId);
   const parent = parentId ? d.byId[parentId] : null;
-  state.newWs = { node: nodeId, parent: parentId || '' };
-  setText($('workspaceDialogTitle'), parent ? 'New sub-workspace' : 'New workspace');
-  setText($('workspaceWhere'), 'On ' + (n ? n.name : nodeId) + (parent ? ', inside ' + parent.name : ''));
+  const isGroup = !!n && n.allNodes;
+  state.newWs = { node: nodeId, parent: parentId || '', allNodes: isGroup };
+  setText($('workspaceDialogTitle'), isGroup ? 'New node group' : (parent ? 'New sub-workspace' : 'New workspace'));
+  setText($('workspaceWhere'), isGroup
+    ? 'In ALL NODES — a group the meta agent manages from a higher level'
+    : ('On ' + (n ? n.name : nodeId) + (parent ? ', inside ' + parent.name : '')));
   $('workspaceName').value = '';
+  $('workspaceName').placeholder = isGroup ? 'All nodes health' : 'My project';
   $('workspacePath').value = '';
   $('workspaceDescription').value = '';
-  updateWorkspacePathHint();
+  $('workspaceGroupField').classList.toggle('hidden', !isGroup);
+  $('workspacePathLabel').classList.toggle('hidden', isGroup);
+  $('workspacePath').classList.toggle('hidden', isGroup);
+  $('workspacePathHint').classList.toggle('hidden', isGroup);
+  if (isGroup) {
+    const candidates = state.nodes.filter((x) => x.kind === 'node' && !x.allNodes);
+    $('workspaceGroupNodes').innerHTML = candidates.length ? candidates.map((x) =>
+      '<label class="group-node">' +
+        '<input type="checkbox" value="' + esc(x.id) + '" />' +
+        '<span class="group-node-name">' + esc(x.name || x.id) + '</span>' +
+        (x.local ? '<span class="badge local">this node</span>' : '') +
+        (!x.online ? '<span class="badge off">offline</span>' : '') +
+      '</label>').join('')
+      : '<div class="form-hint">No other nodes are known yet.</div>';
+  } else {
+    $('workspaceGroupNodes').innerHTML = '';
+    updateWorkspacePathHint();
+  }
   openDialog('workspaceDialog');
   $('workspaceName').focus();
 }
 
 function updateWorkspacePathHint() {
-  if (!state.newWs) return;
+  if (!state.newWs || state.newWs.allNodes) return;
   const d = nd(state.newWs.node);
   const parent = state.newWs.parent ? d.byId[state.newWs.parent] : null;
   const base = parent ? parent.path : d.projectsDir;
@@ -1743,36 +1864,48 @@ async function createWorkspace() {
   const name = $('workspaceName').value.trim();
   if (!name) { toast('The workspace needs a name.', 'warn'); return; }
   const body = { name };
-  const path = $('workspacePath').value.trim();
   const description = $('workspaceDescription').value.trim();
-  if (path) body.path = path;
   if (description) body.description = description;
-  if (state.newWs.parent) body.parent = state.newWs.parent;
+  const group = !!state.newWs.allNodes;
+  if (group) {
+    const nodes = Array.from($('workspaceGroupNodes').querySelectorAll('input:checked'))
+      .map((input) => String(input.value)).filter(Boolean);
+    if (!nodes.length) { toast('Select at least one node to group.', 'warn'); return; }
+    body.nodes = nodes;
+  } else {
+    const path = $('workspacePath').value.trim();
+    if (path) body.path = path;
+    if (state.newWs.parent) body.parent = state.newWs.parent;
+  }
   const nodeId = state.newWs.node;
   try {
     const made = await api(nodeId).post('/api/workspaces', body);
     closeDialog('workspaceDialog');
     await loadNode(nodeId);
-    if (state.newWs.parent) state.openWs.add(wsKey(nodeId, state.newWs.parent));
+    if (!group && state.newWs.parent) state.openWs.add(wsKey(nodeId, state.newWs.parent));
     if (made && made.id) await selectWorkspace(nodeId, String(made.id));
-    toast('Workspace created: ' + (made && made.path ? made.path : name), 'success');
+    toast((group ? 'Node group created: ' : 'Workspace created: ') + (group ? name : (made && made.path ? made.path : name)), 'success');
   } catch (e) {
-    toast('Could not create the workspace: ' + e.message, 'error');
+    toast('Could not create the ' + (group ? 'node group' : 'workspace') + ': ' + e.message, 'error');
   }
 }
 
 async function deleteWorkspace(nodeId, wsId) {
   const w = workspaceOf(nodeId, wsId);
   if (!w) return;
-  if (!window.confirm('Remove "' + (w.name || w.id) + '" from this node?\n\nIts sessions are stopped and deleted. The files in ' + (w.path || 'its folder') + ' stay on disk.')) return;
+  const group = isGroupWs(w);
+  const ask = group
+    ? 'Remove "' + (w.name || w.id) + '" from ALL NODES?\n\nIts sessions (including the meta agent\'s) are stopped and deleted. The nodes themselves stay on the network.'
+    : 'Remove "' + (w.name || w.id) + '" from this node?\n\nIts sessions are stopped and deleted. The files in ' + (w.path || 'its folder') + ' stay on disk.';
+  if (!window.confirm(ask)) return;
   try {
     await api(nodeId).del('/api/workspaces/' + enc(wsId));
     state.openWs.delete(wsKey(nodeId, wsId));
     if (state.sel.node === nodeId && state.sel.ws === wsId) clearSelection();
     await loadNode(nodeId);
-    toast('Workspace removed. Its files were kept.', 'success');
+    toast(group ? 'Node group removed.' : 'Workspace removed. Its files were kept.', 'success');
   } catch (e) {
-    toast('Could not remove the workspace: ' + e.message, 'error');
+    toast('Could not remove the ' + (group ? 'node group' : 'workspace') + ': ' + e.message, 'error');
   }
 }
 
@@ -2074,6 +2207,7 @@ async function loadGlobalTasks() {
 /* ── architecture ── */
 function loadArchitecture() {
   if (!state.sel.node || !state.sel.ws) return;
+  if (isGroupWs(workspaceOf(state.sel.node, state.sel.ws))) return;
   const host = $('architectureView');
   const key = state.sel.node + '/' + state.sel.ws;
   let frame = host.querySelector('.architecture-frame');
@@ -2430,7 +2564,7 @@ async function checkEndpointsConfigured() {
 async function openSettings() {
   if (state.share) return;
   const sel = $('settingsNode');
-  const nodes = state.nodes.filter((n) => n.kind === 'node' && n.online && n.api);
+  const nodes = state.nodes.filter((n) => n.kind === 'node' && n.online && n.api && !n.allNodes);
   sel.innerHTML = nodes.map((n) => '<option value="' + esc(n.id) + '">' + esc(n.name) + (n.local ? ' (this node)' : '') + '</option>').join('');
   const want = state.sel.node && nodes.some((n) => n.id === state.sel.node) ? state.sel.node : 'local';
   sel.value = want;
@@ -2579,6 +2713,7 @@ function onChatClick(e) {
   if (!btn) return;
   const act = btn.dataset.act;
   if (act === 'earlier') { showEarlier(); return; }
+  if (act === 'download-file') { downloadSessionFile(btn.dataset.fileId); return; }
   const m = btn.closest('.msg');
   if (!m) return;
   if (act === 'open-detail') { e.stopPropagation(); openDetailDialog(m); return; }
@@ -2591,6 +2726,10 @@ function onChatClick(e) {
 function bindEvents() {
   $('nodeTree').addEventListener('click', onTreeClick);
   $('chatMessages').addEventListener('click', onChatClick);
+  $('sessionFiles').addEventListener('click', (e) => {
+    const btn = e.target.closest('.session-file');
+    if (btn) downloadSessionFile(btn.dataset.fileId);
+  });
   $('chatMessages').addEventListener('scroll', () => {
     chat.stick = nearBottom();
     if (chat.stick) $('btnScrollDown').classList.add('hidden');

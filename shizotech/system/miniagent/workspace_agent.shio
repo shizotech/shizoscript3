@@ -42,6 +42,9 @@ prompt_queue = [];
 stop_pending = false;
 stdin_closed = false;
 terminal = false;
+meta_pending = [];       // meta_call id -> [result] answered by the node
+meta_next_id = 1;
+META_BRIDGE_TIMEOUT_MS = 180000;
 
 // issue #907 always-retry: no attempt cap; backoff is capped at 30 s.
 WS_AGENT_BACKOFF_MAX_MS = 30000;
@@ -49,6 +52,53 @@ WS_AGENT_BACKOFF_MAX_MS = 30000;
 // ── protocol output ────────────────────────────────────────────────────────
 emit(obj) {
     std.print(obj.compact_string());
+}
+
+// The bridge of the meta orchestrator agent (roles/meta): a tool call is
+// written to stdout as `meta_call`, the node's SessionManager forwards it to
+// the AllNodesNode orchestrator and writes `meta_result` back on stdin.
+class MetaBridge {
+    call(name, args) {
+        id = std.string(meta_next_id);
+        meta_next_id++;
+
+        clean = std.json();
+        if(std.is_json(args)) {
+            for(k, v : args) {
+                key = std.string(k);
+                if(key != "tool_call" && key != "tool_call_index")
+                    clean[key] = v;
+            }
+        }
+
+        emit([
+            type = "meta_call",
+            id = id,
+            name = std.string(name ?? ""),
+            args = clean,
+        ]);
+
+        deadline = std.millis() + META_BRIDGE_TIMEOUT_MS;
+
+        for(1) {
+            cs = std.critical_section_named("meta_bridge");
+            if(meta_pending.has(id)) {
+                result = meta_pending[id].result;
+                meta_pending.erase(id);
+                cs.release();
+                return result;
+            }
+            cs.release();
+
+            if(stop_pending || (agent && agent.should_stop()))
+                return [ok = false, error = "The agent was stopped while the orchestrator call was running."];
+
+            if(std.millis() >= deadline)
+                return [ok = false, error = "The ALL NODES orchestrator did not answer in time.", hint = "The call may still be running; list the sessions or retry."];
+
+            std.sleep(10);
+        }
+    }
 }
 
 // The workspace agent's local mind. It keeps the goal scheduler of this
@@ -75,6 +125,7 @@ class WorkspaceAgentMind {
         emit([
             type = "file",
             name = name,
+            path = path,
             bytes = bytes,
             caption = caption,
             data = std.base64_encode(data),
@@ -384,6 +435,11 @@ read_protocol() {
                   prompt_queue.push_back([text = text, reasoning_effort = effort, attachments = attachments]);
               }
           }
+        else if(type == "meta_result") {
+            cs = std.critical_section_named("meta_bridge");
+            meta_pending[std.string(data.id)] = [result = data.result];
+            cs.release();
+        }
         else if(type == "interrupt") {
             if(agent && agent.running)
                 agent.stop();
@@ -489,9 +545,13 @@ task_scheduler = GoalScheduler(task_space, None, [notify = false]);
 task_scheduler.rescan();
 mind = WorkspaceAgentMind(task_scheduler);
 agent.env.mind = mind;
+if(role == "meta")
+    agent.env.meta = MetaBridge();
 goal_tools_add(agent);
 
-architecture_board = ArchitectureBoard(None, workspace + "/.megamind/architecture", "adaptive", false);
+architecture_board = None;
+if(role != "meta")
+    architecture_board = ArchitectureBoard(None, workspace + "/.megamind/architecture", "adaptive", false);
 
 agent.on_action = [](action) {
     emit([type = "delta", action = action]);
@@ -554,6 +614,7 @@ agent.add_tool(
 
 
 
+if(role != "meta") {
 agent.add_tool("architecture_overview", "Read the current architecture and pending changes for this workspace. Does not run jobs or change source files.", None, [&architecture_board](agt, args) {
     architecture_board.reload();
     view = architecture_board.state();
@@ -613,10 +674,15 @@ agent.add_tool("architecture_remove_edge", "Propose removing an existing archite
     return architecture_board.add_edit([op = "remove_edge", target = args.edge_id, note = "Proposed by workspace agent"]);
 });
 
+}
+
 try {
     messages = agent.llm_api.context.body.messages;
     if(std.is_json(messages) && messages.size()) {
-        messages[0].content += "\n\nWorkspace capabilities: use get_goals before task creation or changes. IMPORTANT TERMINOLOGY: the goal engine's Goal is its scheduled work item; a recurring task IS a recurring Goal, not a separate feature and not merely a simple objective. For every user request to repeat work, ALWAYS use create_recurring_goal (or create_goal with schedule_type=recurring if that tool is unavailable) and choose days (daily, weekdays, weekends, or named weekdays) or every (for example 5m, 30m, 2h, or 2d); sub-day intervals run continuously from activation and need no time window. Do not use create_workspace_task or a one-off goal for recurring work. Use create_workspace_task ONLY for one-off work; create it active and queued (activate=yes is the default). When the user says 'create a task' or 'create a goal', create it ACTIVE; pass activate=no only when the user asks to propose it or not start it. Recurring goals are created active by default too (activate=no only for a proposal). Goals whose allowed actions include merge, release, deploy, delete, force_push, publish or payment stay proposed until the owner approves. Report the resulting schedule and time zone. Use create_goal for other one-time or windowed scheduled work, and set_goal_status only with the user's explicit approval. Use architecture_overview before proposing architecture changes, then use the architecture_add_node, architecture_update_node, architecture_remove_node, architecture_add_edge, architecture_update_edge, or architecture_remove_edge tools. These tools create validated pending changes only; do not edit architecture.json directly, claim edits are applied, or run architecture jobs. The owner reviews pending changes in the Architecture tab.";
+        cap_text = "\n\nWorkspace capabilities: use get_goals before task creation or changes. IMPORTANT TERMINOLOGY: the goal engine's Goal is its scheduled work item; a recurring task IS a recurring Goal, not a separate feature and not merely a simple objective. For every user request to repeat work, ALWAYS use create_recurring_goal (or create_goal with schedule_type=recurring if that tool is unavailable) and choose days (daily, weekdays, weekends, or named weekdays) or every (for example 5m, 30m, 2h, or 2d); sub-day intervals run continuously from activation and need no time window. Do not use create_workspace_task or a one-off goal for recurring work. Use create_workspace_task ONLY for one-off work; create it active and queued (activate=yes is the default). When the user says 'create a task' or 'create a goal', create it ACTIVE; pass activate=no only when the user asks to propose it or not start it. Recurring goals are created active by default too (activate=no only for a proposal). Goals whose allowed actions include merge, release, deploy, delete, force_push, publish or payment stay proposed until the owner approves. Report the resulting schedule and time zone. Use create_goal for other one-time or windowed scheduled work, and set_goal_status only with the user's explicit approval. Use architecture_overview before proposing architecture changes, then use the architecture_add_node, architecture_update_node, architecture_remove_node, architecture_add_edge, architecture_update_edge, or architecture_remove_edge tools. These tools create validated pending changes only; do not edit architecture.json directly, claim edits are applied, or run architecture jobs. The owner reviews pending changes in the Architecture tab.";
+        if(role == "meta")
+            cap_text = "\n\nWorkspace capabilities: use get_goals before task creation or changes. IMPORTANT TERMINOLOGY: the goal engine's Goal is its scheduled work item; a recurring task IS a recurring Goal, not a separate feature and not merely a simple objective. For every user request to repeat work, ALWAYS use create_recurring_goal (or create_goal with schedule_type=recurring if that tool is unavailable) and choose days (daily, weekdays, weekends, or named weekdays) or every (for example 5m, 30m, 2h, or 2d); sub-day intervals run continuously from activation and need no time window. Do not use create_workspace_task or a one-off goal for recurring work. Use create_workspace_task ONLY for one-off work; create it active and queued (activate=yes is the default). When the user says 'create a task' or 'create a goal', create it ACTIVE; pass activate=no only when the user asks to propose it or not start it. Recurring goals are created active by default too (activate=no only for a proposal). Goals whose allowed actions include merge, release, deploy, delete, force_push, publish or payment stay proposed until the owner approves. Report the resulting schedule and time zone. Use create_goal for other one-time or windowed scheduled work, and set_goal_status only with the user's explicit approval. The goal tools operate on this node-group workspace's own .agentspace: a scheduled goal starts another meta orchestrator session here.";
+        messages[0].content += cap_text;
         if(mode == "goal")
             messages[0].content += "\n\nGoal mode: finish the run by calling goal_finish(status=\"finished\" or \"failed\", report=\"...\"). Do not call finalize for a goal run.";
     }

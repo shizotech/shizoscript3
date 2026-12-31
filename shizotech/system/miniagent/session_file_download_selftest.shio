@@ -1,0 +1,156 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  session_file_download_selftest.shio — send_file bookkeeping + fresh download
+//
+//  A file a session sends is recorded on the session (id, name, path) and
+//  GET /api/sessions/<id>/file?id=<file-id> reads it from the workspace disk
+//  again on every request: several downloads see the newest file bytes.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "workspaces"
+#include "api_router"
+
+passed = 0;
+failed = 0;
+
+check(cond, label) {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label);
+    }
+}
+
+test_root = std.user_path() + "/miniagent/session_file_download_selftest_" + std.random_hash(8);
+test_root = fileio.absolute_path(test_root);
+
+if(fileio.exists(test_root))
+    fileio.remove(test_root);
+
+store = WorkspaceStore(test_root);
+proto = store.create("delivery", "", "");
+wsdir = proto.workspace.path;
+config_path = wsdir + "/config.json";
+
+fileio.write_json(config_path, [
+    url = "",
+    token = "",
+    name = "",
+    max_tokens = 128000,
+    max_running_agents = 0,
+], true, true);
+
+registry = WorkspaceRegistry(config_path, "");
+manager = registry.manager;
+manager.register_workspace(proto.workspace.id, wsdir);
+
+// helper shapes
+check(ws_download_content_type("report.md") == "text/markdown", "markdown content type");
+check(ws_download_content_type("photo.png") == "image/png", "image content type");
+check(ws_download_content_type("archive.bin") == "application/octet-stream", "unknown extension fallback");
+
+resolved = ws_file_resolve_path(wsdir, "./reports/report.txt");
+check(fileio.absolute_path(resolved) == fileio.absolute_path(wsdir + "/reports/report.txt"), "relative path resolves against the workspace");
+
+fileio.mkdir(wsdir + "/reports");
+report_path = wsdir + "/reports/report.txt";
+fileio.write_text(report_path, "first version\n");
+
+sid = "delivery-session";
+session = [
+    id = sid,
+    workspace_id = proto.workspace.id,
+    title = "delivery test",
+    mode = "normal",
+    reasoning_effort = "medium",
+    status = "done",
+    prompt = "send me the report",
+    events = [],
+    files = [],
+    token_usage = 0,
+    created = std.millis(),
+    updated = std.millis(),
+    role = "adaptive",
+    report = "",
+    error = "",
+    seq = 0,
+    attempts = 0,
+];
+manager.sessions[sid] = session;
+
+rec = ws_session_file_add(session, [name = "report.txt", path = "reports/report.txt", bytes = 13, caption = "the report"]);
+check(rec.id == "f1" && session.files.size() == 1, "first sent file gets id f1 and is recorded on the session");
+check(ws_session_file_find(session.files, "f1") == rec && std.is_none(ws_session_file_find(session.files, "nope")), "file lookup by id");
+
+// persist/reload keeps the files list
+fileio.write_json(wsdir + "/session_files.json", [files = ws_session_files_copy(session.files)]);
+
+api = ApiRouter();
+ctx = workspaces_api_register(api, config_path, "", registry);
+
+r = api.dispatch("GET", "/api/sessions/" + sid + "/file", None, [id = "f1"]);
+check(r.status_code == 200 && r.json.ok, "file route answers the recorded file");
+check(r.json.data.id == "f1" && r.json.data.name == "report.txt" && r.json.data.content_type == "text/plain", "file route reports id, name and content type");
+first_body = r.json.data.data;
+
+expected_first = std.base64_encode(fileio.read_file(report_path));
+check(first_body == expected_first, "download returns the file bytes from disk");
+
+// the second download reads the file again: changed bytes arrive
+fileio.write_text(report_path, "second version, longer\n");
+r2 = api.dispatch("GET", "/api/sessions/" + sid + "/file", None, [id = "f1"]);
+expected_second = std.base64_encode(fileio.read_file(report_path));
+
+check(r2.status_code == 200 && r2.json.data.data == expected_second && r2.json.data.data != first_body, "a later download fetches the changed file freshly");
+
+// an unknown id is refused, not served from some path
+bad = api.dispatch("GET", "/api/sessions/" + sid + "/file", None, [id = "f404"]);
+check(bad.status_code == 404 && !bad.json.ok && bad.json.error == "unknown file", "unknown file id answers 404");
+
+bad_session = api.dispatch("GET", "/api/sessions/missing-session/file", None, [id = "f1"]);
+check(bad_session.status_code == 404 && bad_session.json.error == "unknown session", "unknown session answers 404");
+
+// deleting the workspace file makes the next download answer 404 (fresh read, no cached bytes)
+fileio.remove(report_path);
+gone = api.dispatch("GET", "/api/sessions/" + sid + "/file", None, [id = "f1"]);
+check(gone.status_code == 404 && !gone.json.ok, "deleted file is no longer downloadable");
+
+// normalizing a loaded list keeps valid entries and defaults the content type
+loaded = ws_session_files_normalize([[id = "f2", name = "notes.txt", bytes = 3, path = "notes.txt"], [name = "missing-id"]]);
+check(loaded.size() == 1 && loaded[0].id == "f2" && loaded[0].content_type == "text/plain" && loaded[0].path == "notes.txt", "normalize keeps id-bearing entries and derives content type");
+
+// an old session that only had file events gets its file list reconstructed
+legacy = ws_session_files_from_events([
+    [type = "file", seq = 4, name = "old.txt", bytes = 5, caption = "old one"],
+    [type = "file", seq = 9, id = "f9", name = "legacy.md", bytes = 12, path = "docs/legacy.md"],
+]);
+check(legacy.size() == 2 && legacy[0].id == "f1" && legacy[0].path == "old.txt" && legacy[1].id == "f9" && legacy[1].path == "docs/legacy.md" && legacy[1].content_type == "text/markdown", "legacy file events rebuild the sent-file list");
+
+// the workspace file of another workspace is resolved through that session's workspace
+other = store.create("other-delivery", "sub", "");
+fileio.write_text(other.workspace.path + "/hello.txt", "hello other\n");
+other_ws = other.workspace.id;
+manager.register_workspace(other_ws, other.workspace.path);
+other_sid = "delivery-session-other";
+other_s = session.copy();
+other_s.id = other_sid;
+other_s.workspace_id = other_ws;
+other_s.files = [];
+manager.sessions[other_sid] = other_s;
+orec = ws_session_file_add(other_s, [name = "hello.txt", path = "hello.txt", bytes = 12]);
+ro = api.dispatch("GET", "/api/sessions/" + other_sid + "/file", None, [id = orec.id]);
+check(ro.status_code == 200 && ro.json.data.data == std.base64_encode(fileio.read_file(other.workspace.path + "/hello.txt")), "each session downloads from its own workspace directory");
+
+if(fileio.exists(test_root))
+    fileio.remove(test_root);
+
+std.print("session_file_download_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+
+std.print("PASSED");
+std.exitprocess(0);

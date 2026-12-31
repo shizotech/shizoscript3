@@ -1,0 +1,419 @@
+// ═════════════════════════════════════════════════════════════════════════════
+// skill_selftest.shio — checks the DeepSeek Computer Use skill layer
+//
+//   shz skill_selftest.shio
+//
+// Loads SKILL.shio the way the miniagent does and drives its registration,
+// schema, vision-preprocessing policy, coordinate mapping and validation paths.
+// The live screenshot check drives the real Win32 capture + JPEG pipeline.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Requires-Builtin: win32
+
+#include "SKILL"
+#include "../../../../includes/openai/simple_json"
+
+class stub_agent
+{
+	added_tools = [];
+	calls = [];
+	visual = [];
+	model_config = None;
+
+	add_tool(name, description, params, callback)
+	{
+		calls[name] = [description = description, params = params, callback = callback];
+		added_tools[name] = [description = description];
+	}
+
+	inject_visual_prompt(raw, image_type = "png", prompt = "")
+	{
+		visual.push_back([
+			bytes = std.len(raw),
+			image_type = image_type,
+			prompt = prompt,
+		]);
+		return "The user will provide you with the requested image.\nStop now and wait for the user to sent the image.";
+	}
+}
+
+passed = 0;
+failed = 0;
+
+check(name, cond, info = "")
+{
+	if(cond)
+	{
+		passed++;
+		//std.print("  PASS  ", name, "\n");
+	}
+	else
+	{
+		failed++;
+		std.print("  FAIL  ", name, "  -> ", info, "\n");
+	}
+}
+
+call_tool(agt, tool_name, args)
+{
+	if(!agt.calls.has(tool_name))
+		return [ok = false, error = "tool not registered: " + tool_name];
+
+	return agt.calls[tool_name].callback(agt, args);
+}
+
+// ----------------------------------------------------------------------------
+// Registration and JSON schema (deepseek discrete alternative)
+// ----------------------------------------------------------------------------
+
+managed agt = stub_agent();
+add_tools(agt);
+
+check("registers desktop_state", agt.calls.has("desktop_state"));
+check("registers desktop_zoom", agt.calls.has("desktop_zoom"));
+check("registers computer_action", agt.calls.has("computer_action"));
+check("every tool has a description", agt.added_tools.size() == 3, agt.added_tools.size());
+
+schema = simple_json(agt.calls.computer_action.params);
+
+check("schema type is object", schema.type == "object", schema.type);
+check("required is exactly action", schema.required.size() == 1 && schema.required[0] == "action", schema.required);
+check("additionalProperties is false", schema.has("additionalProperties") && !schema.additionalProperties, schema.additionalProperties);
+check("action enum matches DeepSeek", schema.properties.action.enum.size() == 8
+	&& schema.properties.action.enum[0] == "left_click"
+	&& schema.properties.action.enum[4] == "drag"
+	&& schema.properties.action.enum[7] == "key_press", schema.properties.action.enum);
+check("x is integer 0..999", schema.properties.x.type == "integer"
+	&& schema.properties.x.minimum == 0 && schema.properties.x.maximum == 999, schema.properties.x);
+check("y is integer 0..999", schema.properties.y.type == "integer"
+	&& schema.properties.y.minimum == 0 && schema.properties.y.maximum == 999, schema.properties.y);
+check("end_x/end_y are present", schema.properties.has("end_x") && schema.properties.has("end_y"));
+check("text is a string", schema.properties.text.type == "string", schema.properties);
+check("scroll_delta_y is an integer", schema.properties.scroll_delta_y.type == "integer", schema.properties.scroll_delta_y);
+
+zoom_schema = simple_json(agt.calls.desktop_zoom.params);
+check("desktop_zoom schema type is object", zoom_schema.type == "object", zoom_schema.type);
+check("desktop_zoom requires x1,y1,x2,y2",
+	zoom_schema.required.size() == 4
+	&& zoom_schema.required[0] == "x1" && zoom_schema.required[1] == "y1"
+	&& zoom_schema.required[2] == "x2" && zoom_schema.required[3] == "y2", zoom_schema.required);
+check("desktop_zoom rejects additional properties", zoom_schema.has("additionalProperties") && !zoom_schema.additionalProperties, zoom_schema.additionalProperties);
+check("desktop_zoom coordinates are integer 0..999",
+	zoom_schema.properties.x1.type == "integer" && zoom_schema.properties.x1.minimum == 0 && zoom_schema.properties.x1.maximum == 999
+	&& zoom_schema.properties.y1.type == "integer" && zoom_schema.properties.y1.minimum == 0 && zoom_schema.properties.y1.maximum == 999
+	&& zoom_schema.properties.x2.type == "integer" && zoom_schema.properties.x2.minimum == 0 && zoom_schema.properties.x2.maximum == 999
+	&& zoom_schema.properties.y2.type == "integer" && zoom_schema.properties.y2.minimum == 0 && zoom_schema.properties.y2.maximum == 999, zoom_schema.properties);
+
+bool_schema = simple_json([flag = "bool(): Boolean property"]);
+check("simple_json maps bool() to boolean", bool_schema.properties.flag.type == "boolean", bool_schema.properties.flag);
+
+// ----------------------------------------------------------------------------
+// Vision strategy selection / interchangeability
+// ----------------------------------------------------------------------------
+
+check("auto selects deepseek_v41 for deepseek model",
+	vision_policy_resolve([], "deepseek-flash").strategy == "deepseek_v41",
+	vision_policy_resolve([], "deepseek-flash").strategy);
+check("auto selects none for unknown model",
+	vision_policy_resolve([], "qwen3-vl").strategy == "none",
+	vision_policy_resolve([], "qwen3-vl").strategy);
+check("explicit strategy overrides auto",
+	vision_policy_resolve([strategy = "none"], "deepseek-flash").strategy == "none",
+	vision_policy_resolve([strategy = "none"], "deepseek-flash").strategy);
+
+managed deepseek_model = [name = "deepseek-flash", vision = []];
+agt.model_config = deepseek_model;
+check("vision_policy_for reads model_config", vision_policy_for(agt).strategy == "deepseek_v41", vision_policy_for(agt).strategy);
+
+managed other_model = [name = "qwen3-vl", vision = []];
+agt.model_config = other_model;
+check("vision_policy_for leaves unknown models untouched", vision_policy_for(agt).strategy == "none", vision_policy_for(agt).strategy);
+
+managed configured_model = [name = "deepseek-flash", vision = [strategy = "none", encode_quality = 85]];
+agt.model_config = configured_model;
+p = vision_policy_for(agt);
+check("vision config overrides strategy", p.strategy == "none" && p.encode_quality == 85, p);
+
+agt.model_config = None;
+
+// ----------------------------------------------------------------------------
+// DeepSeek resizing geometry (reference preprocessing)
+// ----------------------------------------------------------------------------
+
+p = vision_policy_resolve([], "deepseek-flash");
+
+plan = vision_preprocess_size(1920, 1080, p);
+check("1920x1080 -> 1764x1008", plan.width == 1764 && plan.height == 1008, plan);
+check("1920x1080 visual tokens 1008", plan.tokens == 1008, plan.tokens);
+check("1920x1080 resized flag", plan.resized, plan.resized);
+
+plan = vision_preprocess_size(800, 600, p);
+check("800x600 snaps to 798x588", plan.width == 798 && plan.height == 588, plan);
+check("800x600 tokens snap", plan.tokens == (798 / 42) * (588 / 42), plan.tokens);
+
+plan = vision_preprocess_size(16, 16, p);
+check("tiny image snaps to one patch", plan.width == 42 && plan.height == 42, plan);
+
+check("Python round 2.5 ties to even 2", python_round(2.5) == 2, python_round(2.5));
+plan = vision_preprocess_size(105, 105, p);
+check("105x105 snaps with Python ties-to-even", plan.width == 84 && plan.height == 84 && plan.tokens == 4, plan);
+
+plan = vision_preprocess_size(4000, 2000, p);
+check("4000x2000 stays within token cap", plan.tokens <= 1024, plan.tokens);
+check("4000x2000 sides are patch multiples", (plan.width % 42) == 0 && (plan.height % 42) == 0, plan);
+
+plan = vision_preprocess_size(10000, 10000, p);
+check("10000x10000 stays within token cap", plan.tokens <= 1024, plan.tokens);
+
+plan = vision_preprocess_size(333, 222, vision_policy_resolve([strategy = "none"], "deepseek-flash"));
+check("none strategy keeps raw size", plan.width == 333 && plan.height == 222 && !plan.resized, plan);
+
+// Custom registered strategy is interchangeable.
+vision_strategy_register("half", [](w, h, policy) {
+	return [width = w / 2, height = h / 2, tokens = 0, resized = true, strategy = "half"];
+});
+plan = vision_preprocess_size(100, 80, vision_policy_resolve([strategy = "half"], "other-model"));
+check("registered custom strategy is selected", plan.strategy == "half" && plan.width == 50 && plan.height == 40, plan);
+
+// Zoom crop plans enlarge a fitting crop to the token budget and keep the
+// selected strategy interchangeable.
+plan = vision_zoom_plan(300, 225, p);
+check("zoom 300x225 fills DeepSeek budget at 1512x1176", plan.width == 1512 && plan.height == 1176 && plan.tokens == 1008, plan);
+check("zoom 300x225 reports raw crop size", plan.raw_w == 300 && plan.raw_h == 225, plan);
+check("zoom 300x225 marks resized", plan.resized == true, plan.resized);
+plan = vision_zoom_plan(1920, 1080, p);
+check("zoom 1920x1080 matches full-screen DeepSeek preprocessing", plan.width == 1764 && plan.height == 1008 && plan.tokens == 1008, plan);
+plan = vision_zoom_plan(10, 10, p);
+check("zoom tiny crop is capped at 16x", plan.width == 168 && plan.height == 168 && plan.tokens == 16, plan);
+plan = vision_zoom_plan(1920, 1080, vision_policy_resolve([strategy = "none"], "qwen3-vl"));
+check("none strategy leaves an above-budget zoom crop raw", plan.width == 1920 && plan.height == 1080 && !plan.resized && plan.tokens == 0, plan);
+
+// ----------------------------------------------------------------------------
+// Coordinate mapping contract
+// ----------------------------------------------------------------------------
+
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+
+pt = normalized_to_screen(0, 0);
+check("normalized origin maps to monitor origin", pt[0] == 100 && pt[1] == 50, pt);
+
+pt = normalized_to_screen(500, 500);
+check("normalized center maps with W_screen/H_screen",
+	pt[0] == 1061 && pt[1] == 591, pt);
+
+pt = normalized_to_screen(999, 999);
+check("normalized bottom right clamps to physical pixels",
+	pt[0] == 2019 && pt[1] == 1129, pt);
+
+pt = absolute_to_screen(882, 504);
+check("absolute midpoint maps through W_img/H_img",
+	pt[0] == 1060 && pt[1] == 590, pt);
+
+pt = absolute_to_screen(1763, 1007);
+check("absolute bottom right maps through sent -> physical",
+	pt[0] == 2019 && pt[1] == 1129, pt);
+
+check("normalized range detection", !is_pixel_coordinates(500, 500), []);
+check("pixel range detection", is_pixel_coordinates(1000, 500), []);
+check("drag endpoint pixel range detection", is_pixel_coordinates(10, 10, 1763, 1007), []);
+
+pt = coordinates_to_screen(500, 500);
+check("coordinates_to_screen uses normalized by default", pt[0] == 1061 && pt[1] == 591, pt);
+
+pair = coordinates_to_screen_pair(0, 0, 1763, 1007);
+check("drag pair switches whole gesture to pixel mode",
+	pair.mode == "pixels" && pair.from[0] == 0 && pair.from[1] == 0
+	&& pair.to[0] == 1763 && pair.to[1] == 1007
+	&& pair.screen_from[0] == 100 && pair.screen_from[1] == 50
+	&& pair.screen_to[0] == 2019 && pair.screen_to[1] == 1129, pair);
+
+// Zoomed view mapping: coordinates refer to the crop rectangle inside the
+// monitor, not the full monitor rectangle.
+remember_zoom_geometry(10, 20, 1000, 800, 100, 50, 600, 400, 300, 200);
+pt = normalized_to_screen(500, 500);
+check("zoom view normalized center maps inside the crop", pt[0] == 410 && pt[1] == 270, pt);
+pt = normalized_to_screen(999, 999);
+check("zoom view normalized corner clamps to crop bottom-right", pt[0] == 709 && pt[1] == 469, pt);
+pt = absolute_to_screen(150, 100);
+check("zoom view absolute midpoint maps through crop/sent ratio", pt[0] == 410 && pt[1] == 270, pt);
+pt = absolute_to_screen(5000, 5000);
+check("zoom view absolute oversize clamps to crop bottom-right", pt[0] == 709 && pt[1] == 469, pt);
+
+region = zoom_region_rect(0, 0, 999, 999);
+check("zoom full view maps to current crop", std.is_json(region) && region.x == 100 && region.y == 50 && region.w == 600 && region.h == 400, region);
+region = zoom_region_rect(250, 250, 750, 750);
+check("zoom nested region maps relative to current crop",
+	std.is_json(region) && region.x == 250 && region.y == 150 && region.w == 300 && region.h == 200
+	&& region.local_x == 150 && region.local_y == 100 && region.mode == "normalized", region);
+region = zoom_region_rect(150, 100, 1200, 800);
+check("zoom out-of-range corners use absolute pixel mapping",
+	std.is_json(region) && region.mode == "pixels" && region.local_x == 300 && region.local_y == 200
+	&& region.w == 300 && region.h == 200 && region.x == 400 && region.y == 250, region);
+check("zoom empty region returns None", std.is_none(zoom_region_rect(500, 500, 500, 500)), zoom_region_rect(500, 500, 500, 500));
+check("zoom reversed corners are normalized", !std.is_none(zoom_region_rect(750, 750, 250, 250)), zoom_region_rect(750, 750, 250, 250));
+
+remember_zoom_geometry(10, 20, 1000, 800, 950, 50, 100, 200, 300, 600);
+check("zoom view outside monitor rejects geometry", !last_image_ready && std.is_none(normalized_to_screen(500, 500)), normalized_to_screen(500, 500));
+
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+check("full view still clamps to physical monitor pixels", normalized_to_screen(999, 999)[0] == 2019, normalized_to_screen(999, 999));
+
+// ----------------------------------------------------------------------------
+// Bitmap preprocessing + JPEG encoding (DeepSeek image format)
+// ----------------------------------------------------------------------------
+
+bmp = bitmap.bitmap(320, 240);
+bmp.clear(255, 64, 0);
+
+p = vision_policy_resolve([], "deepseek-flash");
+meta = vision_preprocess_bitmap(bmp, p);
+check("bitmap resized to snapped patch grid",
+	meta.width == 336 && meta.height == 252 && bmp.width() == 336 && bmp.height() == 252, meta);
+
+jpeg = vision_encode_jpeg(bmp, 90);
+check("bitmap encodes as non-empty JPEG", !std.is_none(jpeg) && std.len(jpeg) > 100, std.is_none(jpeg) ? 0 : std.len(jpeg));
+
+zoom_bmp = bitmap.bitmap(320, 240);
+zoom_bmp.clear(32, 128, 224);
+p = vision_policy_resolve([], "deepseek-flash");
+meta = vision_zoom_preprocess_bitmap(zoom_bmp, p);
+check("zoom bitmap enlarged to fill patch budget",
+	meta.width == 1512 && meta.height == 1176 && meta.tokens == 1008 && meta.strategy == "deepseek_v41", meta);
+check("zoom bitmap mutated to planned dimensions", zoom_bmp.width() == 1512 && zoom_bmp.height() == 1176, [zoom_bmp.width(), zoom_bmp.height()]);
+zoom_jpeg = vision_encode_jpeg(zoom_bmp, 90);
+check("zoom bitmap encodes as non-empty JPEG", !std.is_none(zoom_jpeg) && std.len(zoom_jpeg) > 100, std.is_none(zoom_jpeg) ? 0 : std.len(zoom_jpeg));
+
+// ----------------------------------------------------------------------------
+// desktop_zoom validation and synthetic crop pipeline
+// ----------------------------------------------------------------------------
+// computer_action validation paths (no real input unless noted)
+// ----------------------------------------------------------------------------
+
+reset_screenshot_state();
+r = call_tool(agt, "computer_action", [action = "move", x = 500, y = 500]);
+check("coordinate action before screenshot fails", !r.ok && r.error.contains("No screenshot"), r);
+
+r = call_tool(agt, "computer_action", [action = "teleport"]);
+check("unknown action fails clearly", !r.ok && r.error.contains("Unknown action"), r);
+
+remember_screenshot_geometry(100, 50, 1920, 1080, 1764, 1008);
+
+r = call_tool(agt, "computer_action", [action = "move"]);
+check("move without x/y fails", !r.ok && r.error.contains("requires x and y"), r);
+
+r = call_tool(agt, "computer_action", [action = "drag", x = 100, y = 100]);
+check("drag without end_x/end_y fails", !r.ok && r.error.contains("end_x"), r);
+
+r = call_tool(agt, "computer_action", [action = "scroll", x = 100, y = 100, scroll_delta_y = 0]);
+check("scroll with zero delta fails", !r.ok && r.error.contains("nonzero"), r);
+
+r = call_tool(agt, "computer_action", [action = "type", text = ""]);
+check("type with empty text fails", !r.ok && r.error.contains("requires text"), r);
+
+r = call_tool(agt, "computer_action", [action = "key_press", text = ""]);
+check("key_press with empty text fails", !r.ok && r.error.contains("requires text"), r);
+
+// ----------------------------------------------------------------------------
+// desktop_zoom validation and synthetic crop pipeline
+// ----------------------------------------------------------------------------
+
+reset_screenshot_state();
+r = call_tool(agt, "desktop_zoom", [x1 = 0, y1 = 0, x2 = 999, y2 = 999]);
+check("desktop_zoom before screenshot fails", !r.ok && r.error.contains("No screenshot"), r);
+
+remember_screenshot_geometry(100, 50, 320, 240, 320, 240);
+r = call_tool(agt, "desktop_zoom", [x1 = 200, y1 = 200, x2 = 800]);
+check("desktop_zoom missing y2 fails", !r.ok && r.error.contains("requires x1"), r);
+r = call_tool(agt, "desktop_zoom", [x1 = 500, y1 = 500, x2 = 500, y2 = 500]);
+check("desktop_zoom zero-area region fails", !r.ok && r.error.contains("Cannot map"), r);
+
+zoom_path = get_screenshot();
+fileio.mkdir(fileio.file_dir(zoom_path));
+source_bmp = bitmap.bitmap(320, 240);
+for(y = 0; y < 240; y++)
+{
+	for(x = 0; x < 320; x++)
+		source_bmp.set_pixel(x, y, x % 256, y % 256, 96);
+}
+source_bmp.save(zoom_path);
+check("synthetic raw screenshot saved", fileio.exists(zoom_path), zoom_path);
+
+agt.model_config = [name = "deepseek-flash", vision = []];
+zoom_result = call_tool(agt, "desktop_zoom", [x1 = 200, y1 = 200, x2 = 800, y2 = 800]);
+check("desktop_zoom returns injected text", std.is_string(zoom_result) && zoom_result.contains("Zoom: source crop 192x144"), zoom_result);
+check("desktop_zoom injects one JPEG", agt.visual.size() == 1 && agt.visual[0].image_type == "jpeg" && agt.visual[0].bytes > 100, agt.visual);
+check("desktop_zoom updates view geometry",
+	last_view_x == 64 && last_view_y == 48 && last_view_w == 192 && last_view_h == 144, [last_view_x, last_view_y, last_view_w, last_view_h]);
+check("desktop_zoom records exact sent zoom dimensions",
+	last_sent_w == 1512 && last_sent_h == 1176 && last_visual_tokens == 1008 && last_vision_strategy == "deepseek_v41",
+	[last_sent_w, last_sent_h, last_visual_tokens, last_vision_strategy]);
+check("desktop_zoom prompt states view semantics",
+	std.is_string(agt.visual[0].prompt) && agt.visual[0].prompt.contains("zoomed crop") && agt.visual[0].prompt.contains("refer to this zoomed crop"), agt.visual[0].prompt);
+pt = normalized_to_screen(500, 500);
+check("computer_action mapping after zoom uses crop coordinates", pt[0] == 260 && pt[1] == 170, pt);
+region = zoom_region_rect(0, 0, 999, 999);
+check("re-zooming full current view keeps nested crop rectangle", std.is_json(region) && region.x == 64 && region.y == 48 && region.w == 192 && region.h == 144, region);
+agt.model_config = None;
+
+// ----------------------------------------------------------------------------
+// live desktop_state pipeline (real Win32 capture + JPEG)
+// ----------------------------------------------------------------------------
+
+managed agent_for_live = stub_agent();
+add_tools(agent_for_live);
+live = call_tool(agent_for_live, "desktop_state", []);
+live_text = std.string(live ?? "");
+live_ok = agent_for_live.visual.size() == 1 && std.is_string(live) && live_text.contains("Screenshot: physical");
+
+if(live_ok)
+{
+	check("live desktop_state delivers a JPEG", agent_for_live.visual.size() == 1
+		&& agent_for_live.visual[0].image_type == "jpeg" && agent_for_live.visual[0].bytes > 100
+		&& live_text.contains("Screenshot: physical"), [n = agent_for_live.visual.size(), a = live_text.substr(0, 80)]);
+	check("live desktop_state records geometry", last_image_ready
+		&& last_screen_w > 0 && last_screen_h > 0 && last_sent_w > 0 && last_sent_h > 0,
+		[sw = last_screen_w, sh = last_screen_h, iw = last_sent_w, ih = last_sent_h]);
+	check("live desktop_state records full-monitor view",
+		last_view_x == 0 && last_view_y == 0 && last_view_w == last_screen_w && last_view_h == last_screen_h,
+		[vx = last_view_x, vy = last_view_y, vw = last_view_w, vh = last_view_h]);
+
+	live_region = zoom_region_rect(400, 400, 420, 420);
+	agent_for_live.model_config = [name = "deepseek-flash", vision = []];
+	live_zoom = call_tool(agent_for_live, "desktop_zoom", [x1 = 400, y1 = 400, x2 = 420, y2 = 420]);
+	check("live desktop_zoom delivers a magnified JPEG", std.is_string(live_zoom)
+		&& live_zoom.contains("Zoom: source crop " + std.string(live_region.w) + "x" + std.string(live_region.h))
+		&& agent_for_live.visual.size() == 2 && agent_for_live.visual[1].image_type == "jpeg"
+		&& agent_for_live.visual[1].bytes > 100, live_zoom);
+	check("live desktop_zoom updates view and sent geometry", std.is_json(live_region)
+		&& last_view_x == live_region.x && last_view_y == live_region.y
+		&& last_view_w == live_region.w && last_view_h == live_region.h
+		&& last_sent_w > last_view_w && last_sent_h > last_view_h
+		&& last_visual_tokens > 0 && last_visual_tokens <= 1024 && last_vision_strategy == "deepseek_v41",
+		[lx = last_view_x, ly = last_view_y, lw = last_view_w, lh = last_view_h, iw = last_sent_w, ih = last_sent_h, tok = last_visual_tokens]);
+
+	agent_for_live.model_config = None;
+	live_reset = call_tool(agent_for_live, "desktop_state", []);
+	check("live desktop_state after zoom resets full-monitor view", std.is_string(live_reset)
+		&& last_view_x == 0 && last_view_y == 0 && last_view_w == last_screen_w && last_view_h == last_screen_h
+		&& agent_for_live.visual.size() == 3, live_reset);
+}
+else if(live_text.contains("Cannot take desktop screenshot"))
+{
+	// Locked/non-interactive session: BitBlt/CursorPos can return access denied.
+	std.print("  NOTE  live desktop_state skipped: desktop capture unavailable in this session\n");
+}
+else
+{
+	check("live desktop_state runs in this session", false, live);
+}
+
+std.print("\nCOMPUTER USE SKILL SELFTEST: ", passed, " passed, ", failed, " failed\n");
+
+if(failed)
+{
+	std.runtime_error("computer_use_on_windows skill_selftest failed");
+}
+else
+{
+	std.print("PASSED\n");
+}

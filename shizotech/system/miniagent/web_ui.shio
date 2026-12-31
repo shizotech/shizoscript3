@@ -148,6 +148,16 @@ web_ui_peers(node) {
     return None;
 }
 
+// The ALL NODES host of this node, None for hosts that have none (stubs, old hosts).
+web_ui_all_nodes(node) {
+    try {
+        if(node && !std.is_none(node.all_nodes))
+            return node.all_nodes;
+    } catch(e) {}
+
+    return None;
+}
+
 web_ui_reply(code, text) {
     return [status_code = code, headers = node_api_headers(), body = std.string(text)];
 }
@@ -239,7 +249,11 @@ web_ui_node_routes(http, node, cfg, api_token) {
         if(!node_api_authorized(req, api_token))
             return node_api_err("Unauthorized", 401);
 
-        list = [web_ui_node_self(node, cfg)];
+        list = [];
+        an = web_ui_all_nodes(node);
+        if(an && an.running)
+            list.push_back(an.summary());
+        list.push_back(web_ui_node_self(node, cfg));
         peers = web_ui_peers(node);
         rev = 0;
 
@@ -262,6 +276,46 @@ web_ui_node_routes(http, node, cfg, api_token) {
 
         node_id = std.string(req.matches[0]);
         path = std.string(req.matches[1]);
+        an = web_ui_all_nodes(node);
+
+        if(an && node_id == an.id) {
+            if(path.starts("/api/sessions/") && path.ends("/stream")) {
+                sid = path.removeprefix("/api/sessions/").removesuffix("/stream");
+
+                if(sid && !sid.contains("/")) {
+                    workspaces_stream_session(an.registry, sid, req, writer);
+                    return;
+                }
+            }
+
+            table = an.api_table;
+            if(!table) {
+                try { table = an.ensure_api_table(api_token); } catch(e) { table = None; }
+            }
+            if(!table)
+                return web_ui_reply(503, [ok = json.bool(false), error = "ALL NODES has no API table."]);
+
+            raw = std.string(req.body ?? "");
+            body_arg = raw.strip() ? raw : None;
+            query = std.json();
+            if(std.is_json(req.query_params)) {
+                for(k, v : req.query_params) {
+                    if(std.string(k) != "token")
+                        query[std.string(k)] = std.string(v);
+                }
+            }
+            headers = [];
+            if(api_token)
+                headers["Authorization"] = "Bearer " + std.string(api_token);
+
+            r = None;
+            try { r = table.dispatch(std.string(req.method), path, body_arg, query, headers); } catch(e) { r = None; }
+            if(!std.is_json(r))
+                return web_ui_reply(500, [ok = json.bool(false), error = "The ALL NODES API call failed."]);
+
+            return [status_code = std.int(r.status_code), headers = node_api_headers(), body = std.string(r.body)];
+        }
+
         peers = web_ui_peers(node);
 
         if(!peers)

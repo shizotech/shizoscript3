@@ -703,6 +703,8 @@ share_api(host, api_router, node_token, cfg, req, writer, invite_token, workspac
             return share_response(404, node_api_err("unknown session", 404).body);
         if(action == "events" && method == "GET")
             return share_pass(api_router, req, node_token, "GET", "/api/sessions/" + sid + "/events", None, req.query_params);
+        if(action == "file" && method == "GET")
+            return share_pass(api_router, req, node_token, "GET", "/api/sessions/" + sid + "/file", None, req.query_params);
         if(action == "prompt" || action == "mode" || action == "effort" || action == "stop") {
             body = None;
             if(method == "POST") {

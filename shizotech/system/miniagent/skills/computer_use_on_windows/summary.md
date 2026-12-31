@@ -1,2 +1,1 @@
-How to interact with the windows desktop UI to solve visual tasks like navigating to a website.
-General UI navigation and interaction under the windows OS.
+DeepSeek Computer Use schema: screenshot plus desktop_zoom and computer_action tools (normalized 0-999 coordinates, zoom crops, accessibility-first fallback) on Windows.

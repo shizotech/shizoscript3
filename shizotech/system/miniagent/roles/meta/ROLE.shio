@@ -1,0 +1,139 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  Role: Meta  (ALL NODES group workspaces)
+//
+//  The meta orchestrator agent of one node-group workspace. It has no file,
+//  command, skill or search tools: it sees the group's nodes and their sessions,
+//  manages them (list, inspect, start, continue, stop, delete) and delegates
+//  work to worker sessions instead of doing it itself.
+//
+//  Every tool forwards a `meta_call` JSON line to the node's AllNodesNode
+//  (agent.env.meta = MetaBridge in workspace_agent.shio); the answer comes
+//  back as a `meta_result` protocol line. The orchestrator calls the local
+//  node's ApiRouter directly and other nodes through NodePeers / ShizoNet.
+// ═════════════════════════════════════════════════════════════════════════════
+
+META_NO_BRIDGE = "No ALL NODES orchestrator is attached to this agent (agt.env.meta is empty).\nThis is a host setup error: report it to the owner and finish the turn.";
+
+meta_bridge(agt) {
+    if(!agt.env.meta)
+        return None;
+    return agt.env.meta;
+}
+
+meta_tool_call(agt, name, args) {
+    bridge = meta_bridge(agt);
+    if(!bridge)
+        return META_NO_BRIDGE;
+
+    result = None;
+    try {
+        result = bridge.call(name, args);
+    } catch(e) {
+        return [ok = false, error = "The orchestrator call '" + name + "' failed: " + std.string(e), hint = "Check the arguments and call again."];
+    }
+
+    if(std.is_none(result))
+        return [ok = false, error = "The orchestrator returned nothing for '" + name + "'.", hint = "Retry the call; if it repeats, report the problem."];
+
+    return result;
+}
+
+add_tools(agt)
+{
+    agt.add_tool(
+        "get_nodes",
+        "The nodes of this group workspace: id, name, online, description, model, load, goals capability and their workspaces (id, name, description) - the places work can go to.\nRead-only. Use the ids or names from this answer for every other tool.",
+        None,
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "get_nodes", []);
+        }
+    );
+
+    agt.add_tool(
+        "list_sessions",
+        "List the sessions of all nodes in this group (or one node / workspace / state): node, workspace, session_id, title, state, role, mode, token usage, report / error previews. Nodes that are offline or do not answer are listed under 'unavailable'.\nRead-only. 'state' filters: open | active | running | finished | failed | question | stopped | all (default).\nUse inspect_session for one session's transcript and full report; use start_session to spawn one.",
+        [
+            node = "string(): OPTIONAL node id or name in the group (all nodes otherwise)",
+            workspace = "string(): OPTIONAL workspace id or name on that node",
+            state = "string(): OPTIONAL state filter: open | active | running | finished | failed | question | stopped | all",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "list_sessions", args);
+        }
+    );
+
+    agt.add_tool(
+        "inspect_session",
+        "Inspect ONE session of a node in this group: status, title, prompt, report, error, token usage and the newest slice of its chat transcript (chat_history: user/assistant messages and tool calls, long texts clipped, images dropped), plus the running turn when it is live.\nRead-only. Use it to see why a session failed or asked a question, or what work it has done. 'node' and 'session_id' come from list_sessions.",
+        [
+            node = "&string(): The node id or name from get_nodes / list_sessions.",
+            session_id = "&string(): The session id from list_sessions.",
+            max_history_bytes = "int(1000,200000): OPTIONAL newest transcript slice in bytes (default 40000).",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "inspect_session", args);
+        }
+    );
+
+    agt.add_tool(
+        "start_session",
+        "Spawn NEW work: a worker session in a workspace of one node in this group. The worker gets the prompt verbatim; work that belongs to no project goes to the workspace General (the default).\nReturns promptly with the session_id; the work is NOT done when the call returns and you must not wait for it - the session runs independently and its state is visible with list_sessions / inspect_session.\n'node' and 'workspace' must be ids or names from get_nodes / list_sessions; never invent them.",
+        [
+            node = "&string(): Target node id or name from get_nodes.",
+            prompt = "&string(): The instruction for the new worker session (in the user's words, verbatim when it is one task).",
+            workspace = "string(): OPTIONAL workspace id or name from get_nodes; empty means General.",
+            title = "string(): OPTIONAL short session title (default: derived from the prompt).",
+            mode = "string(): OPTIONAL normal | goal (loop mode); default normal.",
+            reasoning_effort = "string(): OPTIONAL low | medium | high; default medium.",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "start_session", args);
+        }
+    );
+
+    agt.add_tool(
+        "continue_session",
+        "Send a message into an EXISTING session of a node in this group: a follow-up, a correction, an addition or the answer to a question it asked. It works while the session runs (injected into its turn) and after it finished / failed / stopped / asked a question (the same conversation starts a new turn).\nThe session keeps its whole conversation, so the message needs no explanation. Returns promptly; the result arrives into the session later.",
+        [
+            node = "&string(): The node id or name from list_sessions.",
+            session_id = "&string(): The session id from list_sessions.",
+            message = "&string(): The text to send into the session's conversation.",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "continue_session", args);
+        }
+    );
+
+    agt.add_tool(
+        "stop_session",
+        "Stop a running session of a node in this group. Reports only what the node confirmed.",
+        [
+            node = "&string(): The node id or name from list_sessions.",
+            session_id = "&string(): The session id from list_sessions.",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "stop_session", args);
+        }
+    );
+
+    agt.add_tool(
+        "delete_session",
+        "Delete a session of a node in this group permanently (it stops it and removes its stored chat). Use it to clean up a finished session that is no longer needed.",
+        [
+            node = "&string(): The node id or name from list_sessions.",
+            session_id = "&string(): The session id from list_sessions.",
+        ],
+        [agt](agt2, args)
+        {
+            return meta_tool_call(agt, "delete_session", args);
+        }
+    );
+
+    agt.add_finalize();
+}

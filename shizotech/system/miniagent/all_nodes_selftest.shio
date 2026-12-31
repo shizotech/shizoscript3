@@ -1,0 +1,900 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  all_nodes_selftest.shio — the fixed ALL NODES node and node-group workspaces
+//
+//  Usage:  shz all_nodes_selftest.shio      (from system/miniagent, no LLM)
+//
+//  Checks the group workspace record, the meta role of sessions / goals /
+//  scheduled prompts, the meta orchestrator tools against local and peer API
+//  tables, the ALL NODES API routes, the /api/nodes ordering and the
+//  /api/nodes/all-nodes/api/... proxy, and the SessionManager meta_call pump.
+//  The real node is left to web_ui_selftest; this file uses stub hosts.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#include "all_nodes"
+ #include "node_lib"
+ #include "web_ui"
+ #include "miniagent"
+
+passed = 0;
+failed = 0;
+
+check(cond, label) {
+    if(cond) {
+        passed++;
+        std.print("ok " + label);
+    } else {
+        failed++;
+        std.print("FAIL " + label);
+    }
+}
+
+truthy(x) { return x ? true : false; }
+
+// ── stubs ───────────────────────────────────────────────────────────────────
+
+class StubMainManager {
+    notified = [];
+    files = [];
+    finished = [];
+    forwarded = [];
+    active = 0;
+
+    active_count() { return active; }
+    notify_user(msg) { notified.push_back(std.string(msg)); return true; }
+    file_event(f) { files.push_back(f); }
+    emit_finished_task(task) { finished.push_back(task); }
+    forward_task_finished(task) { forwarded.push_back(task.copy()); return true; }
+}
+
+class StubOwner {
+    running = true;
+    name = "StubNode";
+    description = "stub owner";
+    goals = true;
+    max_workers = 1;
+    cfg = [name = "stub-model"];
+    registry = None;
+    api_table = None;
+    api_token = "";
+    peers = None;
+    all_nodes = None;
+
+    node_name() { return "StubNode"; }
+    ensure_workspace_registry() { return registry; }
+    get_overview() {
+        return [tasks = [], tasks_scheduled = [], tasks_finished = [], tasks_failed = []];
+    }
+    workspaces_summary(limit = 64) {
+        return [
+            [id = "node", name = "General", description = "general work"],
+            [id = "proj", name = "Project", description = "project work"],
+        ];
+    }
+}
+
+class StubAllNodesManager {
+    created = [];
+    sent = [];
+    stopped = [];
+    deleted = [];
+    listeners = [];
+    listener_owners = [];
+    notify_listeners = [];
+    file_listeners = [];
+    notifications = [];
+    sessions = [];
+    token = "";
+    meta_node = None;
+
+    get_session(sid) {
+        sid = ws_str(sid);
+        if(sessions.has(sid))
+            return sessions[sid];
+        return None;
+    }
+
+    session_events(sid) { return []; }
+    active_count() { return sessions.size(); }
+    capacity() { return 2; }
+    max_sessions() { return 2; }
+    stats() { return []; }
+
+    create_session(workspace_id, title = "", mode = "normal", prompt = "", role = "adaptive", reasoning_effort = "medium", origin = "", attachments = None, attachments_prepared = false) {
+        sid = "stub-s-" + std.string(created.size() + 1);
+        created.push_back([
+            workspace_id = workspace_id,
+            title = title,
+            mode = mode,
+            prompt = prompt,
+            role = role,
+            reasoning_effort = reasoning_effort,
+            origin = origin,
+        ]);
+        sessions[sid] = [
+            id = sid,
+            workspace_id = workspace_id,
+            title = title,
+            mode = mode,
+            prompt = prompt,
+            role = role,
+            status = "running",
+            updated = std.millis(),
+            report = "",
+            error = "",
+            token_usage = 0,
+            events = [],
+            seq = 0,
+        ];
+        return [ok = true, prompt = prompt, session = [id = sid, title = title, status = "running", mode = mode]];
+    }
+
+    send_prompt(sid, prompt, reasoning_effort = None, interactive = true, attachments = None, attachments_prepared = false) {
+        sid = ws_str(sid);
+        sent.push_back([sid = sid, prompt = ws_str(prompt)]);
+        s = get_session(sid);
+        if(!s)
+            s = [id = sid, status = "running"];
+        return [ok = true, session = s];
+    }
+
+    stop_session(sid) {
+        sid = ws_str(sid);
+        stopped.push_back(sid);
+        if(sessions.has(sid))
+            sessions[sid].status = "stopped";
+        return true;
+    }
+
+    delete_session(sid) {
+        sid = ws_str(sid);
+        deleted.push_back(sid);
+        sessions.erase(sid);
+        return [ok = true, removed = sid];
+    }
+
+    list_sessions(workspace_id) {
+        out = [];
+        for(k, s : sessions) {
+            if(s.workspace_id == workspace_id)
+                out.push_back(s.copy());
+        }
+        return out;
+    }
+
+    inspect_task(taskid) {
+        s = get_session(taskid);
+        if(!s)
+            return [ok = false, taskid = ws_str(taskid), name = "", state = "lost", active = json.bool(false), report = "", error = "not found", token_usage = 0, last_update_ms = 0];
+        return [
+            ok = true,
+            taskid = s.id,
+            workspace_id = s.workspace_id,
+            name = s.title,
+            role = s.role,
+            mode = s.mode,
+            origin = "",
+            state = "running",
+            active = json.bool(true),
+            report = s.report,
+            error = s.error,
+            token_usage = s.token_usage,
+            last_update_ms = s.updated,
+        ];
+    }
+
+    host_tasks(workspace_id) {
+        out = [];
+        for(k, s : sessions) {
+            if(s.workspace_id == workspace_id)
+                out.push_back(inspect_task(k));
+        }
+        return out;
+    }
+
+    overview(workspace_id) {
+        return [tasks = [], tasks_scheduled = [], tasks_finished = [], tasks_failed = []];
+    }
+
+    add_task_finished_listener(cb, owner = "") {
+        listeners.push_back(cb);
+        listener_owners.push_back(owner);
+    }
+    remove_task_finished_listener(owner) {
+        return true;
+    }
+    add_notify_listener(cb) { notify_listeners.push_back(cb); }
+    add_file_listener(cb) { file_listeners.push_back(cb); }
+    notify_user(msg) {
+        notifications.push_back(std.string(msg));
+        return true;
+    }
+    file_event(f) {}
+    emit_finished_task(task) {}
+    share_file(path, caption = "") { return true; }
+    stop_workspace(workspace_id) { return 1; }
+}
+
+class StubPeers {
+    rev = 7;
+    recs = [];
+    calls = [];
+
+    find(id) {
+        id = std.string(id);
+        for(r : recs) {
+            if(r.id == id)
+                return r;
+        }
+        return None;
+    }
+
+    list() {
+        return [[
+            id = "peer-a",
+            name = "Peer A",
+            kind = "node",
+            local = json.bool(false),
+            online = json.bool(true),
+            ip = "10.0.0.2",
+            description = "Peer desc",
+            model = "peer-model",
+            busy = json.bool(false),
+            tasks_running = 0,
+            goals = json.bool(true),
+            api = json.bool(true),
+            workspaces = 2,
+            last_seen = 0,
+            order = "0peer a",
+        ]];
+    }
+
+    call(id, method, path, body = None, query = None, timeout = 0) {
+        id = std.string(id);
+        method = std.string(method);
+        path = std.string(path);
+        calls.push_back([id = id, method = method, path = path, body = body]);
+
+        if(id != "peer-a")
+            return [ok = false, status_code = 404, body = std.string([ok = json.bool(false), error = "unknown peer"])];
+
+        if(method == "GET" && path == "/api/tasks/overview") {
+            return [ok = true, status_code = 200, body = std.string([
+                ok = json.bool(true),
+                data = [workspaces = [[
+                    id = "node",
+                    name = "General",
+                    goals = [],
+                    sessions = [[
+                        taskid = "peer-s1",
+                        name = "Peer finished",
+                        state = "finished",
+                        active = json.bool(false),
+                        role = "adaptive",
+                        mode = "normal",
+                        origin = "goal",
+                        token_usage = 55,
+                        last_update_ms = 123,
+                        report = "peer report",
+                        error = "",
+                    ]],
+                    scheduled_prompts = [],
+                ]],
+            ]])];
+        }
+
+        if(method == "GET" && path == "/api/sessions/peer-s1") {
+            return [ok = true, status_code = 200, body = std.string([
+                ok = json.bool(true),
+                data = [
+                    taskid = "peer-s1",
+                    title = "Peer finished",
+                    status = "done",
+                    workspace_id = "node",
+                    report = "peer report",
+                    error = "",
+                    token_usage = 55,
+                    chat_history = [[role = "assistant", content = "peer answer"]],
+                    live_text = "",
+                    turn = [],
+                    seq = 4,
+                ],
+            ])];
+        }
+
+        if(method == "GET" && path == "/api/workspaces") {
+            return [ok = true, status_code = 200, body = std.string([
+                ok = json.bool(true),
+                data = [
+                    workspaces = [
+                        [id = "node", name = "General", description = ""],
+                        [id = "peer-proj", name = "Peer Project", description = ""],
+                    ],
+                    general = [id = "node", name = "General"],
+                ],
+            ])];
+        }
+
+        if(method == "POST" && path.starts("/api/workspaces/") && path.ends("/sessions")) {
+            return [ok = true, status_code = 200, body = std.string([
+                ok = json.bool(true),
+                data = [id = "peer-new", title = "Peer work", status = "running", mode = "normal"],
+            ])];
+        }
+
+        return [ok = false, status_code = 404, body = std.string([ok = json.bool(false), error = "no route"])];
+    }
+}
+
+class FakeProc {
+    lines = [];
+    written = [];
+
+    __init__(_lines) { lines = _lines; }
+    running() { return lines.size() > 0; }
+    read_line(pipe, timeout = 0) {
+        if(pipe == "stdout" && lines.size()) {
+            line = lines[0];
+            lines.erase(0);
+            return line;
+        }
+        return "";
+    }
+    write_line(text) {
+        written.push_back(std.string(text));
+        return true;
+    }
+}
+
+class MetaNodeStub {
+    calls = [];
+    meta_call(workspace_id, name, args) {
+        calls.push_back([workspace_id = workspace_id, name = name, args = args]);
+        return [ok = json.bool(true), echo = std.string(name), workspace = std.string(workspace_id)];
+    }
+}
+
+class StubHttp {
+    routes = [];
+    route(method, pattern, handler) {
+        routes.push_back([method = method, pattern = pattern, handler = handler]);
+    }
+    handler(method, pattern) {
+        for(r : routes) {
+            if(r.method == method && r.pattern == pattern)
+                return r.handler;
+        }
+        return None;
+    }
+}
+
+class StubWriter {
+    status_code = 0;
+    sse = [];
+    ended = false;
+    alive = true;
+    write_header(code, ctype, headers) {
+        status_code = std.int(code);
+        return true;
+    }
+    write_sse(data, event) {
+        sse.push_back([event = std.string(event), data = std.string(data)]);
+    }
+    write(text) {}
+    is_client_alive() { return alive; }
+    end() { ended = true; }
+}
+
+fake_req(method, path, matches, body = "", query = None, headers = None) {
+    return [
+        method = method,
+        path = path,
+        body = std.string(body),
+        client_ip = "test",
+        headers = std.is_json(headers) ? headers : std.json(),
+        query_params = std.is_json(query) ? query : std.json(),
+        matches = matches,
+    ];
+}
+
+json_of(body) {
+    parsed = None;
+    try { parsed = std.json(std.string(body), true); } catch(e) { parsed = None; }
+    return parsed;
+}
+
+count_groups(reg) {
+    n = 0;
+    for(w : reg.list()) {
+        if(w.id != "root")
+            n++;
+    }
+    return n;
+}
+
+// ── temp home ───────────────────────────────────────────────────────────────
+
+home_before = MINIAGENT_HOME_OVERRIDE;
+test_home = fileio.absolute_path(std.user_path() + "/miniagent/all_nodes_selftest_" + std.random_hash(8));
+if(fileio.exists(test_home))
+    fileio.remove(test_home);
+fileio.mkdir(test_home);
+miniagent_set_home(test_home);
+
+// ── the node id list helpers ────────────────────────────────────────────────
+
+node_ids = ws_node_ids([" local ", "root", "local", "peer-a", "  "]);
+check(node_ids.size() == 2 && node_ids[0] == "local" && node_ids[1] == "peer-a", "ws_node_ids strips, skips root and removes duplicates");
+check(ws_is_group_record([kind = "all_nodes", nodes = ["local"]]) && !ws_is_group_record([kind = "project"]) && !ws_is_group_record(None), "ws_is_group_record recognises only the ALL NODES kind");
+
+// ── store: extra fields and re-create updates ───────────────────────────────
+
+store_root = test_home + "/store";
+s1 = WorkspaceStore(store_root);
+created = s1.create("Fleet", "", "", "first", [kind = "all_nodes", nodes = ["local", "peer-a"], marker = "keep"]);
+check(created.ok && created.workspace.kind == "all_nodes" && created.workspace.nodes.size() == 2, "store.create merges extra fields into the group record");
+check(fileio.is_directory(created.workspace.path), "group workspace gets its own internal folder");
+
+reused = s1.create("Fleet", "", "", "second", [kind = "all_nodes", nodes = ["peer-b"], description = "second", changed = true]);
+check(reused.ok && reused.reused && reused.workspace.id == created.workspace.id, "store.create reuses the group record with the same folder");
+check(reused.workspace.nodes.size() == 1 && reused.workspace.nodes[0] == "peer-b", "store.create updates the node selection");
+check(reused.workspace.marker == "keep" && reused.workspace.description == "second" && reused.workspace.changed == true, "store.create merges extra keys, keeping the old fields");
+check(s1.list().size() == 2, "store still has only the root and the one group");
+
+// ── group Workspace: kind, role, goals and scheduled prompts ────────────────
+
+TEST_CLOCK = 1000;
+role_mgr = StubAllNodesManager();
+role_ws = Workspace([id = "g-role", name = "Group Role", path = "", parent = "root", kind = "all_nodes", nodes = ["local"]], role_mgr, "", "");
+check(role_ws.kind == "all_nodes" && role_ws.nodes.size() == 1 && role_ws.session_role == "meta", "a group Workspace runs sessions with the meta role");
+
+task_id = role_ws.add_task("Meta task", "Do it");
+check(task_id == "stub-s-1" && role_mgr.created.size() == 1 && role_mgr.created[0].role == "meta", "Workspace.add_task defaults a group session to meta");
+
+prompt_dir = test_home + "/prompt_role";
+fileio.mkdir(prompt_dir);
+role_prompts = PromptScheduler(role_ws, role_mgr, prompt_dir, false);
+role_prompts.clock = []() { return TEST_CLOCK; };
+rec = role_prompts.add("scheduled group check", TEST_CLOCK + 60);
+TEST_CLOCK = 1060;
+check(role_prompts.tick() == 1, "a scheduled prompt in a group workspace fires");
+last_created = role_mgr.created[role_mgr.created.size() - 1];
+check(last_created.workspace_id == "g-role" && last_created.role == "meta" && last_created.origin == "schedule", "PromptScheduler.fire uses the workspace session_role (meta)");
+role_prompts.stop();
+
+// ── the ALL NODES virtual node ──────────────────────────────────────────────
+
+owner = StubOwner();
+main_mgr = StubMainManager();
+main_mgr.active = 2;
+owner.registry = [manager = main_mgr];
+owner.peers = StubPeers();
+owner.peers.recs = [
+    [
+        id = "peer-a", name = "Peer A", kind = "node", online = json.bool(true), ip = "10.0.0.2",
+        info = [
+            name = "Peer A", description = "Peer desc", model = "peer-model", goals = json.bool(true),
+            api = json.bool(true), busy = json.bool(false), tasks_running = 0,
+            workspaces = [
+                [id = "node", name = "General", description = ""],
+                [id = "peer-proj", name = "Peer Project", description = ""],
+            ],
+        ],
+    ],
+    [
+        id = "peer-off", name = "Offline Peer", kind = "node", online = json.bool(false), ip = "10.0.0.3",
+        info = [name = "Offline Peer", description = "off desc", model = "off-model", goals = json.bool(false), api = json.bool(false), workspaces = []],
+    ],
+];
+owner.all_nodes = None;
+
+an = AllNodesNode(owner, [name = "stub-model"], "");
+check(an.id == "all-nodes" && an.name == "ALL NODES" && an.kind == "node" && truthy(an.summary().all_nodes), "AllNodesNode is the fixed ALL NODES node");
+check(an.registry.manager.load_node_workspace == false, "the ALL NODES registry has no General (node) workspace");
+orig_manager = an.registry.manager;
+orig_manager.notify_user("bridge notify");
+check(main_mgr.notified.size() == 1 && main_mgr.notified[0] == "bridge notify", "meta session notifications bridge to the owner node");
+orig_manager.emit_finished_task([
+    id = "g-bridge-fin", workspace_id = "g-bridge", title = "Meta done",
+    status = "done", origin = "", report = "meta report", error = "", token_usage = 7, updated = 321,
+]);
+check(main_mgr.forwarded.size() == 1 && main_mgr.forwarded[0].taskid == "g-bridge-fin" &&
+      main_mgr.forwarded[0].name == "Meta done" && main_mgr.forwarded[0].state == "finished" &&
+      main_mgr.forwarded[0].report == "meta report", "a finished meta session is forwarded to the owner with its own taskid and fields");
+
+fleet = an.registry.create("Fleet", "", "", "fleet desc", ["local", "peer-a", "peer-off", "peer-a", "root"]);
+check(fleet.session_role == "meta" && fleet.nodes.size() == 3 && fleet.nodes[2] == "peer-off", "WorkspaceRegistry.create builds a group record with its nodes");
+check(fileio.is_directory(fleet.path), "a group workspace has an internal storage folder");
+check(fleet.board == None, "a group workspace has no architecture board");
+check(fleet.scheduler && fleet.scheduler.host == fleet && fleet.scheduler.workspace_id == fleet.id, "a group workspace has its own GoalScheduler bound to it");
+check(fleet.prompts && role_ws.session_role == "meta", "a group workspace has its PromptScheduler and the meta role");
+check(fleet.scheduler.running && fleet.prompts.running, "a group workspace's goal and prompt schedulers are started after the ALL NODES host is ready");
+
+check(an.resolve_workspace("") == fleet && an.resolve_workspace(fleet.id) == fleet, "an empty workspace id resolves to the only group");
+check(an.summary().workspaces == 1, "summary counts groups, not the root");
+
+other = an.registry.create("Other", "", "", "", ["peer-a"]);
+check(other && an.resolve_workspace("") == None, "an empty workspace id is ambiguous with two groups");
+del_other = an.registry.delete(other.id);
+check(del_other.ok && an.resolve_workspace("") == fleet, "removing the extra group leaves the single group unambiguous");
+
+// A registry built with deferred schedulers must not fire a persisted group
+// goal / prompt until AllNodesNode has attached its registry and orchestrator.
+deferred_root = test_home + "/deferred_reg";
+deferred_store = WorkspaceStore(deferred_root);
+deferred_rec = deferred_store.create("Deferred", "", "", "", [kind = "all_nodes", nodes = ["local"]]);
+check(deferred_rec.ok, "deferred store group workspace created");
+deferred_reg = WorkspaceRegistry("", "", deferred_root, "", false, MetaNodeStub(), true);
+deferred_ws = deferred_reg.get(deferred_rec.workspace.id);
+check(deferred_ws && !deferred_ws.scheduler.running && !deferred_ws.prompts.running, "a deferred group registry does not start its schedulers during construction");
+deferred_reg.defer_schedulers = false;
+started_deferred = deferred_reg.start_all_schedulers();
+check(deferred_ws.scheduler.running && deferred_ws.prompts.running && started_deferred >= 1, "start_all_schedulers starts deferred goal and prompt schedulers");
+deferred_reg.stop();
+
+// ── local API table of the owner (the virtual node calls it directly) ──────
+
+api_started = [];
+api_prompts = [];
+api_stopped = [];
+api_deleted = [];
+api_live_workspaces = [];
+owner.api_table = ApiRouter();
+
+owner.api_table.route("GET", "^/api/tasks/overview$", [](req, writer) {
+    return node_api_ok([workspaces = [
+        [
+            id = "node", name = "General", goals = [],
+            sessions = [
+                [taskid = "s-local-1", name = "Local failed job", state = "failed", active = json.bool(false), role = "adaptive", mode = "normal", origin = "web", token_usage = 123, last_update_ms = 10, report = "", error = "local boom"],
+                [taskid = "s-local-2", name = "Local running job", state = "running", active = json.bool(true), role = "adaptive", mode = "goal", origin = "web", token_usage = 45, last_update_ms = 20, report = "in progress", error = ""],
+            ],
+            scheduled_prompts = [],
+        ],
+        [
+            id = "proj", name = "Project", goals = [],
+            sessions = [
+                [taskid = "s-local-3", name = "Local finished job", state = "finished", active = json.bool(false), role = "adaptive", mode = "normal", origin = "goal", token_usage = 90, last_update_ms = 30, report = "all good", error = ""],
+            ],
+            scheduled_prompts = [],
+        ],
+    ]]);
+});
+
+owner.api_table.route("GET", "^/api/workspaces$", [](req, writer) {
+    api_live_workspaces.push_back(true);
+    return node_api_ok([
+        workspaces = [
+            [id = "node", name = "General", description = ""],
+            [id = "proj", name = "Project", description = ""],
+            [id = "new-proj", name = "NewProj", description = ""],
+        ],
+        general = [id = "node", name = "General"],
+    ]);
+});
+
+owner.api_table.route("GET", "^/api/sessions/([0-9a-zA-Z_-]+)$", [](req, writer) {
+    sid = std.string(req.matches[0]);
+    return node_api_ok([
+        taskid = sid,
+        title = "Local session",
+        status = "failed",
+        workspace_id = "node",
+        report = "",
+        error = "local boom",
+        token_usage = 123,
+        chat_history = [[role = "assistant", content = "local answer"]],
+        live_text = "",
+        turn = [],
+        seq = 2,
+    ]);
+});
+
+owner.api_table.route("POST", "^/api/workspaces/([0-9a-zA-Z_-]+)/sessions$", [](req, writer) {
+    body = node_api_body(req);
+    api_started.push_back([workspace = std.string(req.matches[0]), body = body.copy()]);
+    return node_api_ok([
+        id = "new-sess-1",
+        title = node_api_get(body, "title"),
+        status = "running",
+        mode = node_api_get(body, "mode", "normal"),
+    ]);
+});
+
+owner.api_table.route("POST", "^/api/sessions/([0-9a-zA-Z_-]+)/prompt$", [](req, writer) {
+    body = node_api_body(req);
+    api_prompts.push_back([session_id = std.string(req.matches[0]), prompt = node_api_get(body, "prompt")]);
+    return node_api_ok([session_id = std.string(req.matches[0]), status = "running", prompt = node_api_get(body, "prompt")]);
+});
+
+owner.api_table.route("POST", "^/api/sessions/([0-9a-zA-Z_-]+)/stop$", [](req, writer) {
+    api_stopped.push_back(std.string(req.matches[0]));
+    return node_api_ok([session_id = std.string(req.matches[0]), status = "stopped"]);
+});
+
+owner.api_table.route("DELETE", "^/api/sessions/([0-9a-zA-Z_-]+)$", [](req, writer) {
+    api_deleted.push_back(std.string(req.matches[0]));
+    return node_api_ok([removed = std.string(req.matches[0])]);
+});
+
+// ── MetaOrchestrator tools ──────────────────────────────────────────────────
+
+orch = an.orchestrator;
+resolved = orch.resolve_node(fleet.id, "stubnode");
+check(resolved && resolved.id == "local" && resolved.name == "StubNode", "resolve_node finds a node by name (case-insensitive)");
+check(std.is_none(orch.resolve_node(fleet.id, "nope")), "resolve_node returns None for an unknown node");
+
+nodes_result = orch.call(fleet.id, "get_nodes", std.json());
+check(nodes_result.ok && nodes_result.count == 3 && nodes_result.nodes[0].id == "local" && nodes_result.nodes[1].id == "peer-a" && nodes_result.nodes[2].id == "peer-off", "get_nodes lists the group nodes in stored order");
+check(truthy(nodes_result.nodes[0].local) && truthy(nodes_result.nodes[0].busy) && nodes_result.nodes[0].workspaces.size() == 2 && truthy(nodes_result.nodes[0].goals), "the local node row describes workspaces, load and goals");
+check(truthy(nodes_result.nodes[1].online) && nodes_result.nodes[1].model == "peer-model" && !truthy(nodes_result.nodes[2].online) && nodes_result.nodes[2].name == "Offline Peer", "peer rows carry the peer status and metadata");
+
+sessions_result = orch.call(fleet.id, "list_sessions", std.json());
+check(sessions_result.ok && sessions_result.count == 4 && sessions_result.unavailable.size() == 1, "list_sessions collects local and peer sessions and reports the offline peer");
+check(sessions_result.unavailable[0].node == "peer-off" && sessions_result.unavailable[0].error == "node offline", "the offline node is listed under unavailable");
+found_local = None;
+found_peer = None;
+for(s : sessions_result.sessions) {
+    if(s.session_id == "s-local-1")
+        found_local = s;
+    if(s.session_id == "peer-s1")
+        found_peer = s;
+}
+check(found_local && found_local.node == "local" && found_local.workspace_id == "node" && found_local.state == "failed" && found_local.error == "local boom", "a local session keeps its node, workspace and error");
+check(found_peer && found_peer.node == "peer-a" && found_peer.state == "finished" && found_peer.report == "peer report", "a peer session keeps its node, state and report");
+check(orch.call(fleet.id, "list_sessions", [state = "error"]).count == 1, "list_sessions filters state error (failed only)");
+check(orch.call(fleet.id, "list_sessions", [state = "open"]).count == 1, "list_sessions filters state open (active sessions)");
+check(orch.call(fleet.id, "list_sessions", [node = "StubNode", workspace = "General"]).count == 2, "list_sessions filters by node name and workspace name");
+bad_list = orch.call(fleet.id, "list_sessions", [node = "nope"]);
+check(!bad_list.ok && bad_list.error.contains("Unknown node"), "list_sessions refuses a node that is not in the group");
+
+local_inspect = orch.call(fleet.id, "inspect_session", [node = "local", session_id = "s-local-1"]);
+check(local_inspect.ok && local_inspect.node == "local" && local_inspect.node_name == "StubNode" && local_inspect.error == "local boom", "inspect_session calls the local node API and tags the result");
+check(local_inspect.chat_history.size() == 1 && local_inspect.note.contains("chat_history"), "inspect_session keeps the transcript slice and explains it");
+
+peer_inspect = orch.call(fleet.id, "inspect_session", [node = "peer-a", session_id = "peer-s1"]);
+check(peer_inspect.ok && peer_inspect.node == "peer-a" && peer_inspect.chat_history.size() == 1 && peer_inspect.chat_history[0].content == "peer answer", "inspect_session reads a peer session over the peers API");
+check(orch.call(fleet.id, "inspect_session", [node = "local"]).error.contains("session_id"), "inspect_session requires session_id");
+check(orch.call(fleet.id, "inspect_session", [node = "nope", session_id = "x"]).error.contains("Unknown node"), "inspect_session refuses an unknown node");
+off_inspect = orch.call(fleet.id, "inspect_session", [node = "peer-off", session_id = "x"]);
+check(!off_inspect.ok && off_inspect.error.contains("offline"), "inspect_session refuses an offline peer");
+
+live_before = api_live_workspaces.size();
+started = orch.call(fleet.id, "start_session", [node = "local", prompt = "Do work", workspace = "NewProj", title = "T", mode = "goal", reasoning_effort = "high"]);
+check(started.ok && started.session_id == "new-sess-1" && started.workspace_id == "new-proj" && started.node == "local", "start_session resolves a fresh workspace through GET /api/workspaces and returns the new session");
+check(api_live_workspaces.size() == live_before + 1, "resolve_workspace_live asked the node for workspaces when its published table lagged");
+start_rec = api_started[api_started.size() - 1];
+check(start_rec.workspace == "new-proj" && start_rec.body.prompt == "Do work" && start_rec.body.role == "adaptive" && start_rec.body.mode == "goal" && start_rec.body.reasoning_effort == "high" && start_rec.body.title == "T", "start_session posts prompt, mode, effort and title; the target session is a worker (adaptive)");
+
+default_start = orch.call(fleet.id, "start_session", [node = "local", prompt = "Default work"]);
+check(default_start.ok && default_start.workspace_id == "node" && default_start.node == "local", "start_session defaults to the node's General workspace");
+check(orch.call(fleet.id, "start_session", [node = "local"]).error.contains("prompt"), "start_session requires prompt");
+check(orch.call(fleet.id, "start_session", [node = "peer-off", prompt = "x"]).error.contains("offline"), "start_session refuses an offline peer");
+check(orch.call(fleet.id, "start_session", [node = "nope", prompt = "x"]).error.contains("Unknown node"), "start_session refuses an unknown node");
+bad_ws = orch.call(fleet.id, "start_session", [node = "local", prompt = "x", workspace = "missing"]);
+check(!bad_ws.ok && bad_ws.error.contains("Unknown workspace") && bad_ws.workspaces.size() == 2, "start_session refuses an unknown workspace and lists the valid ones");
+peer_start = orch.call(fleet.id, "start_session", [node = "peer-a", prompt = "Peer work", workspace = "peer-proj"]);
+check(peer_start.ok && peer_start.session_id == "peer-new" && peer_start.node == "peer-a" && peer_start.workspace_id == "peer-proj", "start_session starts work on an online peer through the peers API");
+
+continued = orch.call(fleet.id, "continue_session", [node = "local", session_id = "s-local-2", message = "More please"]);
+check(continued.ok && continued.status == "running" && continued.session_id == "s-local-2", "continue_session posts the message into the existing session");
+check(api_prompts[api_prompts.size() - 1].session_id == "s-local-2" && api_prompts[api_prompts.size() - 1].prompt == "More please", "continue_session sends the prompt to /api/sessions/<id>/prompt");
+check(orch.call(fleet.id, "continue_session", [node = "local", session_id = "s-local-2"]).error.contains("message"), "continue_session requires message");
+check(orch.call(fleet.id, "continue_session", [node = "peer-off", session_id = "x", message = "y"]).error.contains("offline"), "continue_session refuses an offline peer");
+
+stopped = orch.call(fleet.id, "stop_session", [node = "local", session_id = "s-local-2"]);
+check(stopped.ok && stopped.state == "stopped" && api_stopped[api_stopped.size() - 1] == "s-local-2", "stop_session calls /stop and reports the confirmed state");
+check(orch.call(fleet.id, "stop_session", [node = "local"]).error.contains("session_id"), "stop_session requires session_id");
+check(orch.call(fleet.id, "stop_session", [node = "peer-off", session_id = "x"]).error.contains("offline"), "stop_session refuses an offline peer");
+
+removed = orch.call(fleet.id, "delete_session", [node = "local", session_id = "s-local-2"]);
+check(truthy(removed.ok) && truthy(removed.removed) && api_deleted[api_deleted.size() - 1] == "s-local-2", "delete_session deletes the session");
+check(orch.call(fleet.id, "delete_session", [node = "local"]).error.contains("session_id"), "delete_session requires session_id");
+check(orch.call(fleet.id, "delete_session", [node = "peer-off", session_id = "x"]).error.contains("offline"), "delete_session refuses an offline peer");
+
+unknown_tool = orch.call(fleet.id, "bogus", std.json());
+check(!unknown_tool.ok && unknown_tool.known_tools.size() == 7, "an unknown orchestrator tool lists the known tools");
+
+// ── the ALL NODES API table and group workspace routes ─────────────────────
+
+stub_manager = StubAllNodesManager();
+an.registry.manager = stub_manager;
+stub_manager.meta_node = an;
+table = an.ensure_api_table("");
+
+made = table.dispatch("POST", "/api/workspaces", [name = "Fleet API", nodes = ["local", "peer-a"], description = "api group"]);
+check(made.status_code == 200 && made.json.ok && made.json.data.kind == "all_nodes" && made.json.data.nodes.size() == 2, "POST /api/workspaces creates a node group with the selected nodes");
+api_group = an.registry.get(made.json.data.id);
+check(api_group && api_group.kind == "all_nodes" && api_group.scheduler && api_group.board == None, "the API-created group workspace has its scheduler and no architecture board");
+bad_create = table.dispatch("POST", "/api/workspaces", [name = "Bad"]);
+check(bad_create.status_code == 400 && bad_create.json.error == "Select at least one node to group", "POST /api/workspaces refuses a group without nodes");
+groups_before = count_groups(an.registry);
+dup = table.dispatch("POST", "/api/workspaces", [name = "Fleet API", nodes = ["peer-a"], description = "changed"]);
+check(dup.status_code == 200 && dup.json.data.id == made.json.data.id && dup.json.data.nodes.size() == 1 && dup.json.data.nodes[0] == "peer-a", "re-creating the same group updates its node selection");
+check(count_groups(an.registry) == groups_before && dup.json.data.description == "changed", "re-creating the same group reuses the record and updates its description");
+check(api_group.nodes.size() == 1 && api_group.nodes[0] == "peer-a", "re-creating a group refreshes the running Workspace node selection");
+
+created_before = stub_manager.created.size();
+sess_res = table.dispatch("POST", "/api/workspaces/" + api_group.id + "/sessions", [prompt = "Group prompt", mode = "goal", reasoning_effort = "high"]);
+check(sess_res.status_code == 200 && sess_res.json.data.id == "stub-s-" + std.string(created_before + 1), "POST /api/workspaces/<id>/sessions starts a session in a group workspace");
+sess_rec = stub_manager.created[stub_manager.created.size() - 1];
+check(sess_rec.workspace_id == api_group.id && sess_rec.role == "meta" && sess_rec.prompt == "Group prompt" && sess_rec.mode == "goal" && sess_rec.reasoning_effort == "high" && sess_rec.origin == "web", "a group workspace session defaults to the meta role");
+
+worker_res = table.dispatch("POST", "/api/workspaces/" + api_group.id + "/sessions", [prompt = "Explicit worker", role = "worker"]);
+check(worker_res.status_code == 200 && stub_manager.created[stub_manager.created.size() - 1].role == "worker", "an explicit role overrides the group meta default");
+
+task_res = table.dispatch("POST", "/api/workspaces/" + api_group.id + "/tasks", [goal = "Recurring check", name = "Check", mode = "goal"]);
+check(task_res.status_code == 200 && task_res.json.data.taskid && task_res.json.data.name == "Check", "POST /api/workspaces/<id>/tasks creates a task in a group workspace");
+task_rec = stub_manager.created[stub_manager.created.size() - 1];
+check(task_rec.workspace_id == api_group.id && task_rec.role == "meta" && task_rec.prompt == "Recurring check" && task_rec.mode == "goal" && task_rec.origin == "web", "a group workspace task defaults to the meta role");
+
+task_worker = table.dispatch("POST", "/api/workspaces/" + api_group.id + "/tasks", [goal = "Worker task", role = "worker"]);
+check(task_worker.status_code == 200 && stub_manager.created[stub_manager.created.size() - 1].role == "worker", "an explicit task role overrides the group meta default");
+
+direct_tid = an.add_task("Meta task", "Check all nodes", "adaptive", api_group.id);
+check(direct_tid && stub_manager.created[stub_manager.created.size() - 1].role == "meta", "AllNodesNode.add_task defaults / maps adaptive to meta for a group workspace");
+bad_task = an.add_task("No workspace", "x", "", "missing");
+check(std.is_json(bad_task) && !bad_task.ok && bad_task.error.contains("unknown node group workspace"), "AllNodesNode.add_task refuses an unknown group workspace");
+check(an.id == "all-nodes" && an.summary().id == "all-nodes" && an.summary().name == "ALL NODES", "resolving an unknown workspace keeps the ALL NODES node id and name fixed");
+check(an.summary().workspaces == 2, "summary counts the two groups after the API creates one, still excluding root");
+
+secured = an.ensure_api_table("secret-token");
+unauth = secured.dispatch("GET", "/api/workspaces");
+auth = secured.dispatch("GET", "/api/workspaces", None, None, [Authorization = "Bearer secret-token"]);
+check(unauth.status_code == 401 && auth.status_code == 200 && auth.json.ok && auth.json.data.workspaces.size() >= 1, "the ALL NODES API enforces the node token and accepts the bearer header");
+table = an.ensure_api_table("");
+
+// ── /api/nodes and the /api/nodes/all-nodes/api/... proxy ──────────────────
+
+fake_http = StubHttp();
+web_ui_node_routes(fake_http, owner, owner.cfg, "");
+nodes_route = fake_http.handler("GET", "^/api/nodes$");
+proxy_route = fake_http.handler("*", "^/api/nodes/([0-9a-zA-Z_-]+)(/api/.*)$");
+check(nodes_route && proxy_route, "web_ui_node_routes registers /api/nodes and the node proxy");
+
+owner.all_nodes = an;
+nodes_http = nodes_route(fake_req("GET", "/api/nodes", []), None);
+nodes_parsed = json_of(nodes_http.body);
+check(nodes_http.status_code == 200 && nodes_parsed.ok && nodes_parsed.data.nodes.size() == 3, "GET /api/nodes answers the ALL NODES row, the local node and the peers");
+check(nodes_parsed.data.nodes[0].id == "all-nodes" && truthy(nodes_parsed.data.nodes[0].all_nodes) && nodes_parsed.data.nodes[0].name == "ALL NODES", "ALL NODES is the fixed first node row");
+check(nodes_parsed.data.nodes[1].id == "local" && truthy(nodes_parsed.data.nodes[1].local) && nodes_parsed.data.nodes[2].id == "peer-a", "the local node and the peers follow ALL NODES");
+check(nodes_parsed.data.rev == 7, "the node list keeps the peers revision");
+
+owner.all_nodes = None;
+plain_http = nodes_route(fake_req("GET", "/api/nodes", []), None);
+plain_parsed = json_of(plain_http.body);
+check(plain_http.status_code == 200 && plain_parsed.data.nodes.size() == 2 && plain_parsed.data.nodes[0].id == "local", "a host without ALL NODES keeps the old node list");
+owner.all_nodes = an;
+
+proxy_req = fake_req("GET", "/api/nodes/all-nodes/api/workspaces", ["all-nodes", "/api/workspaces"]);
+proxy_http = proxy_route(proxy_req, None);
+proxy_parsed = json_of(proxy_http.body);
+check(proxy_http.status_code == 200 && proxy_parsed.ok && proxy_parsed.data.workspaces.size() >= 2 && proxy_parsed.data.workspaces.size() <= 4, "the all-nodes proxy dispatches /api/workspaces to the ALL NODES API");
+group_records = 0;
+for(w : proxy_parsed.data.workspaces) {
+    if(w.kind == "all_nodes")
+        group_records++;
+}
+check(group_records == 2, "the proxied workspace list contains the two node-group records");
+
+stub_manager.sessions["group-stream"] = [
+    id = "group-stream", workspace_id = fleet.id, title = "Stream", mode = "normal", status = "done",
+    prompt = "", events = [], token_usage = 0, seq = 0,
+];
+stream_req = fake_req("GET", "/api/nodes/all-nodes/api/sessions/group-stream/stream", ["all-nodes", "/api/sessions/group-stream/stream"], "", [since = "0"]);
+stream_writer = StubWriter();
+proxy_route(stream_req, stream_writer);
+check(stream_writer.status_code == 200 && stream_writer.sse.size() >= 1 && stream_writer.sse[0].event == "status" && stream_writer.ended, "the all-nodes proxy streams an ALL NODES session over SSE");
+
+// ── SessionManager pump: a meta_call gets its meta_result ──────────────────
+
+pump_store_root = test_home + "/pump_store";
+pump_store = WorkspaceStore(pump_store_root);
+pump_ws = pump_store.create("Pump", "", "");
+check(pump_ws.ok, "pump store workspace created");
+
+// The constructor argument attaches the meta host to the SessionManager before
+// any persisted workspace scheduler / prompt scheduler can fire a meta_call.
+early_manager = SessionManager(pump_store, "", "", true, MetaNodeStub());
+check(early_manager.meta_node && early_manager.meta_node.meta_call("w", "get_nodes", []).ok, "SessionManager accepts the ALL NODES meta host in its constructor");
+early_manager.stop_workspace(pump_ws.workspace.id);
+
+pump_manager = SessionManager(pump_store, "", "", true);
+pump_manager.meta_node = MetaNodeStub();
+pump_id = "meta-pump-1";
+pump_manager.sessions[pump_id] = [
+    id = pump_id, workspace_id = pump_ws.workspace.id, title = "Meta pump", mode = "normal",
+    reasoning_effort = "medium", status = "running", prompt = "", attachments = [], events = [],
+    chat_history_size_at_prompt = 0, token_usage = 0, created = std.millis(), updated = std.millis(),
+    role = "meta", origin = "", report = "", error = "", seq = 0, attempts = 0,
+];
+pump_proc = FakeProc([
+    [type = "ready", session_id = pump_id, history_messages = 0].compact_string(),
+    [type = "meta_call", id = "call-7", name = "get_nodes", args = std.json()].compact_string(),
+    [type = "done", ok = json.bool(true), status = "finished", report = "done", token_usage = 0].compact_string(),
+]);
+pump_manager.procs[pump_id] = pump_proc;
+pump_manager.pump(pump_id);
+check(pump_manager.meta_node.calls.size() == 1 && pump_manager.meta_node.calls[0].name == "get_nodes" && pump_manager.meta_node.calls[0].workspace_id == pump_ws.workspace.id, "SessionManager.pump forwards a meta_call to the AllNodesNode orchestrator");
+check(pump_proc.written.size() >= 1, "the pump writes a meta_result back to the session");
+written = json_of(pump_proc.written[0]);
+check(written.type == "meta_result" && written.id == "call-7" && truthy(written.result.ok) && written.result.echo == "get_nodes" && written.result.workspace == pump_ws.workspace.id, "the meta_result carries the call id and the orchestrator answer");
+check(pump_manager.get_session(pump_id).status == "done", "the session continues to its terminal done line after the meta_call");
+
+// missing host -> a readable error result, not a crash
+pump_manager.meta_node = None;
+pump_id2 = "meta-pump-2";
+pump_manager.sessions[pump_id2] = pump_manager.sessions[pump_id].copy();
+pump_manager.sessions[pump_id2].id = pump_id2;
+pump_manager.sessions[pump_id2].status = "running";
+pump_proc2 = FakeProc([
+    [type = "meta_call", id = "call-8", name = "get_nodes", args = std.json()].compact_string(),
+    [type = "done", ok = json.bool(false), status = "failed", report = "x", token_usage = 0].compact_string(),
+]);
+pump_manager.procs[pump_id2] = pump_proc2;
+pump_manager.pump(pump_id2);
+written2 = json_of(pump_proc2.written[0]);
+check(!truthy(written2.result.ok) && written2.result.error.contains("No ALL NODES host"), "a meta_call without an attached ALL NODES host answers ok=false");
+
+// ── the meta role registers only orchestrator tools ────────────────────────
+
+meta_cfg_path = test_home + "/meta_config.json";
+fileio.write_json(meta_cfg_path, [url = "", token = "", name = "", max_tokens = 8000, max_running_agents = 0], true, true);
+meta_cfg = ModelConfig();
+meta_cfg.load(meta_cfg_path, false);
+meta_agent = miniagent(meta_cfg, "meta");
+meta_tools = meta_agent.llm_api.tools.tool_callbacks;
+check(meta_tools.has("get_nodes") && meta_tools.has("list_sessions") && meta_tools.has("inspect_session") &&
+      meta_tools.has("start_session") && meta_tools.has("continue_session") && meta_tools.has("stop_session") &&
+      meta_tools.has("delete_session") && meta_tools.has("finalize"), "the meta role registers its seven orchestrator tools and finalize");
+check(!meta_tools.has("read_file") && !meta_tools.has("write_file") && !meta_tools.has("architecture_overview"), "the meta role has no file or architecture tools");
+no_bridge = meta_tools["get_nodes"](std.json());
+check(std.is_string(no_bridge) && no_bridge.contains("No ALL NODES orchestrator"), "a meta tool without the host bridge reports a readable setup error");
+
+// ── cleanup ────────────────────────────────────────────────────────────────
+
+an.stop();
+pump_manager.stop_workspace(pump_ws.workspace.id);
+
+// ── real Node integration: ensure_workspace_registry owns ALL NODES ────────
+
+node_home = test_home + "/node_host_home";
+fileio.mkdir(node_home);
+miniagent_set_home(node_home);
+node = Node(meta_cfg, meta_cfg_path, 1, "IntegrationNode", "integration");
+node_reg = node.ensure_workspace_registry();
+check(node.all_nodes && node.all_nodes.id == "all-nodes" && node.all_nodes.owner == node, "Node.ensure_workspace_registry attaches the ALL NODES host to the node");
+check(node.all_nodes.registry != node_reg && node.all_nodes.registry.manager.load_node_workspace == false, "the ALL NODES registry is separate and owns no General workspace");
+check(node.all_nodes.registry.manager.meta_node == node.all_nodes, "the group SessionManager has its ALL NODES host attached before schedulers run");
+node_table = node.start_api_table("");
+check(node.all_nodes.api_table && node.all_nodes.api_table != node_table, "the node's API table builds the ALL NODES table under it");
+api_group2_res = node.all_nodes.api_table.dispatch("POST", "/api/workspaces", [name = "Integration Group", nodes = ["local"], description = "integration group"]);
+api_group2 = node.all_nodes.registry.get(api_group2_res.json.data.id);
+check(api_group2_res.status_code == 200 && api_group2 && api_group2.kind == "all_nodes" && api_group2.nodes.size() == 1 && api_group2.nodes[0] == "local", "the real Node creates a group workspace through its ALL NODES API");
+check(api_group2.board == None && api_group2.scheduler && api_group2.scheduler.host == api_group2 && api_group2.session_role == "meta", "a real group workspace has a meta scheduler and no architecture board");
+check(node.all_nodes.summary().workspaces == 1 && node.all_nodes.summary().name == "ALL NODES", "the real ALL NODES summary counts its group");
+check(api_group2.path.starts(node.all_nodes.registry.store.root), "the group workspace's internal folder lives under the ALL NODES storage root");
+
+main_forwarded = [];
+node_reg.manager.add_task_finished_listener([main_forwarded](task) { main_forwarded.push_back(task.copy()); }, "integration_bridge");
+node.all_nodes.registry.manager.notify_user("integration notify");
+check(node_reg.manager.notifications.size() == 1 && node_reg.manager.notifications[0].message == "integration notify", "a real meta session notification reaches the owner node's notifications");
+node.all_nodes.registry.manager.emit_finished_task([
+    id = "integration-fin", workspace_id = api_group2.id, title = "Integration done",
+    status = "done", origin = "", report = "done report", error = "", token_usage = 9, updated = 123,
+]);
+check(main_forwarded.size() == 1 && main_forwarded[0].taskid == "integration-fin" && main_forwarded[0].workspace_id == api_group2.id && main_forwarded[0].state == "finished", "a real meta session completion is forwarded to the owner's listeners");
+
+node.stop();
+check(std.is_none(node.all_nodes) && std.is_none(node.registry), "Node.stop stops and releases the ALL NODES host and its registry");
+
+miniagent_set_home(home_before);
+if(fileio.exists(test_home))
+    fileio.remove(test_home);
+
+std.print("all_nodes_selftest: " + std.string(passed) + " passed, " + std.string(failed) + " failed");
+if(failed) {
+    std.print("FAIL");
+    std.exitprocess(1);
+}
+std.print("PASSED");
+std.exitprocess(0);

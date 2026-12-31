@@ -149,6 +149,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .badge { font-family: var(--mono); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); color: var(--text-secondary); white-space: nowrap; }
 .badge.local { color: var(--amber-strong); border-color: var(--amber-line); background: var(--amber-soft); }
 .badge.gateway { color: var(--info); border-color: rgba(116, 182, 214, 0.35); background: var(--info-soft); }
+.badge.allnodes { color: var(--violet); border-color: rgba(181, 155, 224, 0.4); background: var(--violet-soft); }
 .badge.off { color: var(--bad); border-color: rgba(227, 106, 82, 0.35); }
 
 .tree-children { padding: 2px 4px 6px 6px; }
@@ -508,3 +509,25 @@ body.share-mode #sidebar .section-head { display: none; }
 .share-account-form { padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.18); }
 .share-account-form .form-label { margin-top: 0; }
 .share-account-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+
+
+/* ── ALL NODES: node-group workspace dialog ── */
+.group-nodes { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; margin: 4px 0 8px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: rgba(0, 0, 0, 0.18); }
+.group-node { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.group-node:hover { background: rgba(255, 255, 255, 0.05); }
+.group-node input { accent-color: var(--amber); }
+.group-node-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+
+/* ── sent files of the open session: download fresh from the node ── */
+.session-files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 18px; border-bottom: 1px solid var(--line); background: rgba(0, 0, 0, 0.18); }
+.session-files.hidden { display: none; }
+.session-file { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; background: rgba(0, 0, 0, 0.25); color: var(--text); cursor: pointer; font-family: var(--mono); font-size: 11px; line-height: 1.5; }
+.session-file:hover { border-color: var(--line-strong); background: rgba(255, 255, 255, 0.07); }
+.session-file .fa-download { width: 12px; height: 12px; color: var(--amber-strong); }
+.session-file-name { max-width: 240px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.session-file-size { color: var(--text-secondary); white-space: nowrap; }
+.session-file-caption { color: var(--text-secondary); max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.file-notice { display: inline-flex; align-items: center; gap: 8px; }
+.notice-download { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border: 1px solid var(--amber-line); border-radius: 5px; background: var(--amber-soft); color: var(--amber-strong); cursor: pointer; font-family: var(--mono); font-size: 11px; }
+.notice-download:hover { background: rgba(255, 180, 80, 0.2); }
+.notice-download .fa-download { width: 11px; height: 11px; }

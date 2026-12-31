@@ -45,10 +45,12 @@ browser Ã¢â€â‚¬Ã¢â€“Âº web interface of ANY node Ã¢â€
 | File | What it is |
 |---|---|
 | `__init__.shio` | the CLI: the console agent, and the dispatch to `--node` / `--init` / `--telegram-gateway` |
-| `model_config.shio` | `ModelConfig()` Ã¢â‚¬â€ endpoint/model/generation config, flat and profile JSON layouts |
+| `model_config.shio` | `ModelConfig()` Ã¢â‚¬â€ endpoint/model/generation config plus optional `vision` preprocessing policy, flat and profile JSON layouts |
 | `model_config_cli.shio` | shared CLI config resolver: named configs, cwd search, profiles, create/list/save |
 | `miniagent.shio` | the agent class: role loading, tools, subagents, LLM turn loop |
 | `node_lib.shio` | `Node` Ã¢â‚¬â€ the **AI node** as a class: one `WorkspaceRegistry`, its own "General" workspace, the ShizoNet service, the peers, optional web/API (`node_architecture.md`) |
+| `all_nodes.shio` | the fixed **ALL NODES** node: node-group workspaces, the `MetaOrchestrator` tools, and the ALL NODES API table (`workspace_spec.md`, "ALL NODES node groups") |
+| `node_request.shio` | the result shape of one `Node.request()` turn, shared by `Node` and ALL NODES |
 | `node.shio` | the command line of a node (`shz miniagent --node ...`), nothing else |
 | `node_peers.shio` | `NodePeers` Ã¢â‚¬â€ the other nodes and gateways this node sees on ShizoNet, and one API call to one of them |
 | `workspaces.shio` | `Workspace`, `WorkspaceRegistry`, `WorkspaceStore`, `SessionManager`, the live feed and the workspace API (`workspace_spec.md`) |
@@ -73,7 +75,7 @@ browser Ã¢â€â‚¬Ã¢â€“Âº web interface of ANY node Ã¢â€
 | `miniagent_storage.shio` | the one storage root (`std.user_path()/miniagent`, `--data-dir <dir>` moves it) shared by node, goals and workspaces |
 | `megamind.shio` | legacy `Megamind()` worker pool; the node does not use it |
 | `flow_spec.md` | the runtime flow: workspace registry, session subprocess, gateway path, the single finalize contract |
-| `roles/` | the AI roles: `adaptive` (workers), `router` (gateway), `receptionist` (only the isolated Telegram client), `single_action/*`, `util/*` (`blind_tester`: tests from a spec) |
+| `roles/` | the AI roles: `adaptive` (workers), `meta` (ALL NODES orchestrator), `router` (gateway), `receptionist` (only the isolated Telegram client), `single_action/*`, `util/*` (`blind_tester`: tests from a spec) |
 
 ## Model configs
 
@@ -169,12 +171,11 @@ shz miniagent --node --web --port 8080 --api-token secret --config gpu
 Serves http://localhost:13337/ Ã¢â‚¬â€ every page works offline (no CDN). `web/readme.md` has the
 page internals.
 
-* **Sidebar: every node of the network**, each one collapsible: this node first, then the others
+* **Sidebar: every node of the network**, each one collapsible: **ALL NODES** fixed at the top (see below), then this node and the others
   it sees on ShizoNet (a gateway shows as a row without workspaces). Under a node its
   workspaces (the node's own one is "General"), under a workspace its sessions. `+` on a node
-  makes a workspace **on that node**, `+` on a workspace starts a session. Everything a node
-  shows for itself works for the others: sessions, tasks, architecture, settings. The sidebar
-  toggle stays in the top bar, so a collapsed sidebar can always be reopened.
+  makes a workspace **on that node** (`+` on ALL NODES opens the node-group dialog), `+` on a workspace starts a session. Everything a node
+  shows for itself works for the others: sessions, tasks, architecture, settings.
 * **Chat** Ã¢â‚¬â€ a session of a workspace. The first prompt starts it. Reasoning is one line (the
   sentence being thought); a click opens the whole text. A tool call is one line with its
   state; a click shows **every parameter and the result**, the square icon opens it in a window
@@ -239,6 +240,30 @@ A workspace that is **created without a path** (the `+` of the web interface wit
 field empty, `POST /api/workspaces` without `path`) gets a new folder
 `./workspaces/<name>` below the directory the node was started in; the dialog shows the folder
 before it is made. A sub-workspace without a path goes below its parent's folder.
+
+## ALL NODES node groups
+
+**ALL NODES** is one fixed virtual node at the top of `/api/nodes` and the sidebar (`id: "all-nodes"`,
+`all_nodes: true`). It is not tied to a project directory. Its workspaces are **node groups**: a group
+holds the ids of other real nodes on the network.
+
+* The `+` of ALL NODES opens a different workspace dialog: pick the nodes to group in checkboxes instead
+  of typing a folder. `POST /api/workspaces` on the ALL NODES API takes `{name, description?, nodes: [..]}`
+  and refuses a group without nodes. The group's own storage (`.megamind/sessions`, `.agentspace` for
+  goals) lives below `std.user_path()/miniagent/all_nodes/<slug>`.
+* A session in a node-group workspace runs the **meta** role (`roles/meta`, `session_role = "meta"`), not
+  the usual worker. It has **no file, command, skill or search tools**: it sees the group's nodes and
+  their sessions and delegates work by starting worker sessions on them. Its tools (`get_nodes`,
+  `list_sessions`, `inspect_session`, `start_session`, `continue_session`, `stop_session`,
+  `delete_session`) travel as `meta_call` protocol lines from `workspace_agent.shio` to the node's
+  `AllNodesNode` (`MetaOrchestrator`), which answers with `meta_result`; the orchestrator calls the
+  local node's API table directly and the other group nodes through `NodePeers` (ShizoNet). The meta
+  agent also keeps the goal tools for its group's own `.agentspace`.
+* A group workspace has a `GoalScheduler` and `PromptScheduler` but no architecture board: recurring
+  goals such as "check all nodes and their sessions for errors and report" run meta sessions on
+  schedule. The dashboard hides the Architecture tab for a group.
+* The ALL NODES API is exposed through the same proxy as a node (`/api/nodes/all-nodes/api/...`,
+  including the session SSE stream); regular nodes and their workspaces behave unchanged.
 
 ## Goals (scheduled autonomous work)
 
@@ -446,6 +471,11 @@ starts and supervises it, so one command runs the node, the web interface and th
   the message and attached in full as a `.md` document. The workspace agents have
   `send_file(path, caption)`: the file travels as a `file` event
   (base64, up to 20 MB) to every gateway and arrives as a Telegram document.
+  The session records each sent file (id, name, workspace path, bytes, caption); the
+  web UI shows a download button for it in the session (and next to the live file
+  notice) that fetches the file freshly from the node through
+  `GET /api/sessions/<id>/file?id=<file-id>`, so the same file can be downloaded
+  again and again, also from a remote node over ShizoNet or the shared invite page.
 * Commands of an owner chat: `/help` `/id` `/nodes` `/tasks [state]` `/status` `/goals [node]`
   `/goal <run|pause|resume|cancel|archive> <id> [node]` `/allow` `/deny` `/forget`
   `/guest add|remove` `/guests`.
@@ -610,6 +640,8 @@ shz workspaces_selftest.shio    workspace store, session manager, scheduler, del
                                   agent protocol, the turn log of a running turn, and the
                                   max_sessions queue (a full pool accepts a queued task; the oldest starts when a slot frees)
                                   -> 91 checks
+shz session_file_download_selftest.shio  send_file recording, file lookup, fresh
+                                 download over the session API, legacy events -> 16 checks
 shz tests/session_queue_test.shio  max_sessions queue: a full pool accepts tasks instead of
                                   refusing them; FIFO start when a slot frees; prompt and delete behavior
                                   -> 85 checks

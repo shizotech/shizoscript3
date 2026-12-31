@@ -8,10 +8,14 @@ sessions, architecture and tasks live inside the workspace directory, not in the
 | Path | Owner | Purpose |
 |---|---|---|
 | `node_lib.shio` | backend | `Node` class: `WorkspaceRegistry`, own node `Workspace`, the API route table, ShizoNet service, web/API (`node.shio` is its command line) |
+| `all_nodes.shio` | backend | the fixed ALL NODES node: node-group workspaces, `MetaOrchestrator` tools, the ALL NODES API table |
+| `node_request.shio` | backend | the result shape shared by `Node.request()` and `AllNodesNode.request()` |
 | `api_router.shio` | backend | `ApiRouter`: the routes of this spec are registered on it; HTTP and ShizoNet (`ai_api`) serve the same table |
 | `workspaces.shio` | backend | `Workspace`, `WorkspaceRegistry`, `WorkspaceStore`, `SessionManager`, API registration |
 | `workspace_agent.shio` | backend | subprocess session agent, `--config-spec`, JSON line protocol (`done status=stopped` on intentional stop; `file` / `notify` events) |
 | `workspaces_selftest.shio` | backend | store / settings / protocol tests |
+| `session_file_download_selftest.shio` | backend | `send_file` file recording + fresh `/api/sessions/<id>/file` download tests |
+| `all_nodes_selftest.shio` | backend | ALL NODES node, group workspaces, orchestrator tools, proxy and meta_call pump tests |
 | `web/index.html`, `web/dashboard.css`, `web/dashboard.js` | frontend | workspace dashboard |
 | `web/*` existing modules | frontend may reuse components, must not rewrite archive/chat/tasks pages |
 | `web_ui.shio` | parent | includes and registers `workspaces.shio`; the web UI is the connector to `WorkspaceRegistry`, and to the registries of the other nodes (`/api/nodes/<id>/api/...`) |
@@ -28,6 +32,7 @@ sessions, architecture and tasks live inside the workspace directory, not in the
 - `WorkspaceStore.ensure_agentspace` initializes each real workspace/subworkspace with `.agentspace/` when registered and repairs missing template files on load (2026-11-06). The synthetic `root` workspace does not get its own `.agentspace/`.
 - `.agentspace/` is the sole goal-engine root per real workspace: preferences, templates, goals and runtime ledger. It is initialized from the bundled `agentspace_template/` without overwriting existing files. Existing goal files under the former `.megamind/tasks/` root are imported here on workspace load; the legacy directory is left intact as a backup and is no longer read or written. All registered real workspace schedulers start at node startup; the synthetic `root` workspace has no project goal store.
 - The Node's own goal/architecture store is node-level at `std.user_path()/miniagent/node`: `.agentspace` and `.megamind/architecture`. The Node's own Workspace ("General", id `node`) lives there too, with its sessions under `node/.megamind/sessions`; the registry adopts it (`WorkspaceRegistry.adopt`), so every route of this spec takes `node` as a workspace id. It is independent of the directory the node was started from.
+- ALL NODES node-group workspaces live below `std.user_path()/miniagent/all_nodes/<slug>` (the `miniagent_all_nodes_root()` store root). They are not project directories; the folder is their internal session/goal storage (no `ArchitectureBoard`, `.agentspace` for goals).
 - `.megamind/` contains:
   - `.megamind/sessions/<session_id>/session.json` (metadata and a bounded 300-event live/replay window)
   - `.megamind/sessions/<session_id>/chat.json` (the complete agent conversation, the source for chat reloads)
@@ -60,6 +65,32 @@ directories are reused; missing directories are created. `.megamind` is created 
 {"id":"...","name":"...","path":"...","parent":"...","created":123,"description":""}
 ```
 
+### ALL NODES node groups
+
+One fixed virtual node, **ALL NODES** (`id: "all-nodes"`, `all_nodes: true`), sits at the top of
+`/api/nodes` and the sidebar. Its workspaces are **node groups**, not project folders: the record
+carries `kind: "all_nodes"` and `nodes: [<node id>...]` (stripped, unique, non-root ids), and its own
+internal storage folder for sessions/architecture/goals lives below
+`std.user_path()/miniagent/all_nodes/<slug>`. `WorkspaceRegistry.group_workspaces` makes `create`
+build such a record; `POST /api/workspaces` on the ALL NODES API requires a non-empty `nodes` list
+(400 otherwise) and updates the node selection when the same group is created again.
+
+A group `Workspace` has `session_role = "meta"`: every default session, goal task and scheduled prompt
+runs the `meta` role (`roles/meta`, no file/command/skill/search tools). It keeps its `GoalScheduler`
+and `PromptScheduler` (so recurring goals work on the group's `.agentspace`) but has no
+`ArchitectureBoard`.
+
+The meta agent's tools call back into the node's `AllNodesNode` (`MetaOrchestrator`) over the session
+protocol (`meta_call` / `meta_result`, below). The orchestrator sees the group's nodes and their
+workspaces (`get_nodes`, `list_sessions`, `inspect_session`) and manages sessions
+(`start_session`, `continue_session`, `stop_session`, `delete_session`): `start_session` spawns an
+ordinary adaptive worker session in a workspace of a target node (local API table directly; peers
+through `NodePeers` / ShizoNet) and returns promptly without waiting for the work.
+
+The ALL NODES API table serves the workspace routes of its own registry; `web_ui.shio` exposes it to
+the dashboard through `/api/nodes/all-nodes/api/...` (JSON routes and the session SSE stream). Regular
+nodes keep their normal workspaces and roles.
+
 `GET /api/workspaces` returns `{tree, workspaces, settings, stats, projects_dir, general}`
 (`general`: the record of the node's own workspace, `projects_dir`: where a workspace without
 a path will go — the dialog of the page shows it).
@@ -89,6 +120,7 @@ Routes:
 - `GET /api/sessions/<id>` includes the complete `chat_history` plus in-flight `live_text`; the event array is only a bounded replay window and must not be used as the full transcript. While a turn runs it also has `turn` (the turn so far as items, below) and `turn_seq` (the `seq` of the last event that is in it), and its `status` is the current one.
   - The web page asks for a **chunk**: `?history_max_bytes=<n>&history_view=web` returns the newest messages (at most `n` serialized bytes, images/audio payloads dropped, very long text clipped) with `chat_history_total`, `chat_history_offset`, `chat_history_count` and `chat_history_more`. `?history_before=<offset>&history_max_bytes=<n>&history_view=web` returns the chunk before it. Without these parameters the complete history is returned. A long transcript then does not time out over ShizoNet (`web_ui.shio` proxy, `dashboard.js`).
 - `GET /api/sessions/<id>/events?since=<seq>&wait=<ms>` => `{session_id, status, seq, terminal, events}`: the events of the stream as JSON. It answers at once when there are newer ones or the session is terminal, otherwise when one arrives or after `wait` (at most 10 s). For a caller that cannot hold an SSE stream: a node that serves another node's session (`web_ui_remote_stream`).
+- `GET /api/sessions/<id>/file?id=<file-id>` => `{session_id, id, name, bytes, content_type, data}` for a file recorded on the session by a `send_file` protocol event. The bytes are read from the session's workspace disk on every request (`data` base64, JSON over ShizoNet), so the same file can be downloaded repeatedly and after the turn ended; a missing file or unknown id answers 404. The session also carries `files: [{id, name, bytes, caption, path, content_type, time}]` (persisted in `session.json`) and the `file` stream event carries the recording `id`.
 - `DELETE /api/sessions/<id>` stops the worker if needed and permanently removes that session's stored files.
 - `POST /api/sessions/<id>/prompt` body `{prompt, reasoning_effort?, attachments?}`; an effort override is persisted,
   then the running turn is interrupted and the new prompt is sent. `prompt` may be empty when `attachments` is
@@ -239,6 +271,7 @@ server. Settings and sessions live in `<miniagent_home>/shares/<workspace_id>.js
 {"type":"stats","token_usage":0}
 {"type":"file",...}          // share_file protocol event
 {"type":"notify",...}        // notify_user protocol event
+{"type":"meta_call","id":"...","name":"get_nodes","args":{...}}  // meta role tool -> AllNodesNode (no file/command tools)
 ```
 
 It reads stdin JSON lines:
@@ -248,6 +281,7 @@ It reads stdin JSON lines:
 {"type":"interrupt"}
 {"type":"mode","mode":"normal|goal"}
 {"type":"stop"}
+{"type":"meta_result","id":"...","result":{...}}  // SessionManager answers meta_call with this
 ```
 
 The UI labels the existing `goal` mode as **Loop**. A new prompt while a turn runs interrupts:
@@ -256,9 +290,17 @@ same prompt until the agent finalizes with `finished`, `failed` or `question`. A
 and needs the owner; a crash / API failure / process exit before a terminal state is reported as
 `failed` with its reason (the subprocess exit is the terminal result, not an invisible retry).
 
+A session running the `meta` role has `MetaBridge` (`agent.env.meta`): each orchestrator tool emits
+`{"type":"meta_call","id":"...","name":"...","args":{...}}` on stdout and waits (with the stop/timeout
+guards) for `{"type":"meta_result","id":"...","result":{...}}` on stdin. `SessionManager.pump()` forwards
+the call to `AllNodesNode.meta_call(workspace_id, name, args)` (`MetaOrchestrator`) and writes the result
+back; a missing host or an exception becomes a readable `ok = false` result. `meta_pending` keeps the
+answer by call id. The meta role is the only role that takes this bridge; regular worker roles are
+unchanged.
+
 ## Architecture and tasks
 
-For a workspace `W`, `W.scheduler` owns the scheduler and `W.board` owns the board:
+For a workspace `W`, `W.scheduler` owns the scheduler and `W.board` owns the board (a group workspace of ALL NODES has a `scheduler` and `prompts` but no `board`, and `W.session_role == "meta"`):
 
 - `ArchitectureBoard(W, W.path + "/.megamind/architecture", role)`
 - `GoalScheduler(W.path + "/.agentspace", W, [workspace_id = W.id])`

@@ -1,0 +1,385 @@
+// ═════════════════════════════════════════════════════════════════════════════
+// vision_resize.shio — interchangeable screenshot preprocessing for vision models
+//
+// The Computer Use skill delivers screenshots to the model. Some vision encoders
+// resize them before/while tokenizing, so coordinates returned by the model can
+// refer to the resized image. This module centralizes that policy:
+//
+//   * strategy registry:  vision_strategy_register(name, fn)
+//   * policies:           vision_default_policy / vision_policy_resolve / vision_policy_for
+//   * strategies:         "deepseek_v41", "none" (+ custom strategies)
+//   * bitmap pipeline:    vision_preprocess_bitmap, vision_encode_jpeg
+//
+// DeepSeek-V4.1-Flash-1214 uses 14x14 patches merged 3x3 (42px stride) and at
+// most 1024 visual tokens per image. This is the reference preprocessing from
+// the DeepSeek-V4.1-Flash-1214 Computer Use / image specification. New models
+// with different geometry register a strategy and are selected by name in the
+// model config ("vision": {"strategy": "..."}) — no call site changes.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#pragma once
+
+import nanogui;
+
+DEEPSEEK_PATCH_STRIDE = 42;        // 14px patch * 3x spatial merge
+DEEPSEEK_MAX_IMAGE_TOKENS = 1024;  // per-image visual token cap
+
+// Zoom crops are upscaled to fill the active image budget. These caps keep an
+// accidental tiny crop or extreme aspect ratio from producing huge bitmaps.
+VISION_ZOOM_MAX_SCALE = 16.0;
+VISION_ZOOM_MAX_DIMENSION = 8192;
+
+// Global registry of resize strategies: name -> fn(width, height, policy) -> plan
+VISION_STRATEGIES = [];
+
+// Kernel copies a 24-bit BGR bitmap into a tightly packed RGB buffer (the row
+// stride of bitmap_image has no padding for 24-bit images; pixels are BGR).
+kernel void cu_bgr_to_rgb(u8* dst, const u8* src)
+{
+	u32 p = gid;
+	u32 o = p * 3;
+	dst[o] = src[o + 2];
+	dst[o + 1] = src[o + 1];
+	dst[o + 2] = src[o];
+}
+
+vision_default_policy()
+{
+	return [
+		strategy = "auto",
+		patch_stride = DEEPSEEK_PATCH_STRIDE,
+		max_image_tokens = DEEPSEEK_MAX_IMAGE_TOKENS,
+		encode_quality = 90,
+	];
+}
+
+vision_strategy_register(name, fn)
+{
+	if(name)
+		VISION_STRATEGIES[name] = fn;
+}
+
+// Merge an optional policy override object into the default policy. Unknown
+// keys are kept so a custom strategy can read its own parameters.
+vision_merge_policy(policy, override)
+{
+	if(std.is_json(override) && !std.is_list(override))
+	{
+		for(i = 0; i < override.size(); i++)
+		{
+			k = override.key(i);
+			policy[k] = override[i];
+		}
+	}
+
+	return policy;
+}
+
+// Model names that are known to use the DeepSeek vision geometry. Unknown
+// models get "none" (send the raw image; normalized coordinates stay safe even
+// if the server resizes it later).
+vision_auto_strategy(model_name)
+{
+	n = std.string(model_name ?? "").lowercase();
+
+	if(n.contains("deepseek"))
+		return "deepseek_v41";
+
+	return "none";
+}
+
+// Resolve a policy object and a model name into a policy with a registered
+// strategy. A plain policy (model name omitted) is also accepted.
+vision_policy_resolve(policy, model_name = "")
+{
+	merged = vision_merge_policy(vision_default_policy(), policy);
+
+	strategy = std.string(merged.strategy ?? "auto").strip().lowercase();
+	if(!strategy || strategy == "auto")
+		strategy = vision_auto_strategy(model_name);
+
+	if(!VISION_STRATEGIES.has(strategy))
+		strategy = "none";
+
+	merged.strategy = strategy;
+	return merged;
+}
+
+// Read the optional "vision" object of the agent's ModelConfig and resolve it
+// for the configured model name. Stub agents without model_config also work.
+vision_policy_for(agt)
+{
+	override = None;
+	model_name = "";
+
+	try {
+		if(agt && agt.model_config)
+		{
+			model_name = std.string(agt.model_config.name ?? "");
+			override = agt.model_config.vision;
+		}
+	}
+	catch(e) {}
+
+	return vision_policy_resolve(override, model_name);
+}
+
+// No client-side resizing: send the screenshot pixel dimensions unchanged.
+vision_strategy_none(width, height, policy)
+{
+	w = std.int(width);
+	h = std.int(height);
+	if(w < 1) w = 1;
+	if(h < 1) h = 1;
+
+	return [
+		width = w,
+		height = h,
+		tokens = 0,
+		resized = false,
+		strategy = "none",
+	];
+}
+
+// DeepSeek-V4.1-Flash-1214 reference resizing:
+//   max_pixels = max_image_tokens * patch_stride^2
+//   scale = sqrt(max_pixels / (w*h)) when the image exceeds the pixel budget
+//   snap both sides to multiples of patch_stride, minimum one patch
+//   decrement the larger side one patch at a time until the token cap holds
+// Python's round() uses ties-to-even (banker's rounding); math.round() in
+// ShizoScript rounds .5 away from zero. The reference preprocessing algorithm
+// uses Python's round, so snap dimensions with the same tie rule.
+python_round(v)
+{
+	fl = math.floor_int(std.float(v));
+	frac = std.float(v) - std.float(fl);
+	if(frac < 0.5)
+		return fl;
+	if(frac > 0.5)
+		return fl + 1;
+
+	return math.mod(std.float(fl), 2.0) == 0.0 ? fl : fl + 1;
+}
+
+vision_strategy_deepseek_v41(width, height, policy)
+{
+	stride = std.int(policy.patch_stride ?? DEEPSEEK_PATCH_STRIDE);
+	max_tokens = std.int(policy.max_image_tokens ?? DEEPSEEK_MAX_IMAGE_TOKENS);
+
+	if(stride < 1)
+		stride = DEEPSEEK_PATCH_STRIDE;
+	if(max_tokens < 1)
+		max_tokens = DEEPSEEK_MAX_IMAGE_TOKENS;
+
+	orig_w = std.int(width);
+	orig_h = std.int(height);
+	if(orig_w < 1) orig_w = 1;
+	if(orig_h < 1) orig_h = 1;
+
+	max_pixels = std.float(max_tokens) * std.float(stride) * std.float(stride);
+	area = std.float(orig_w) * std.float(orig_h);
+	scale = 1.0;
+
+	if(area > max_pixels)
+		scale = math.sqrt(max_pixels / area);
+
+	target_w = python_round(std.float(orig_w) * scale / std.float(stride)) * stride;
+	target_h = python_round(std.float(orig_h) * scale / std.float(stride)) * stride;
+
+	if(target_w < stride) target_w = stride;
+	if(target_h < stride) target_h = stride;
+
+	for((target_w / stride) * (target_h / stride) > max_tokens)
+	{
+		if(target_w >= target_h)
+		{
+			target_w -= stride;
+			if(target_w < stride) target_w = stride;
+		}
+		else
+		{
+			target_h -= stride;
+			if(target_h < stride) target_h = stride;
+		}
+	}
+
+	tokens = (target_w / stride) * (target_h / stride);
+
+	return [
+		width = target_w,
+		height = target_h,
+		tokens = tokens,
+		resized = (target_w != orig_w || target_h != orig_h),
+		strategy = "deepseek_v41",
+	];
+}
+
+// Ask the resolved strategy for the target dimensions.
+vision_preprocess_size(width, height, policy)
+{
+	strategy = std.string(policy.strategy ?? "none").lowercase();
+
+	if(VISION_STRATEGIES.has(strategy))
+	{
+		fn = VISION_STRATEGIES[strategy];
+		if(std.is_function(fn))
+			return fn(width, height, policy);
+	}
+
+	return vision_strategy_none(width, height, policy);
+}
+
+// Plan a zoom crop for maximum detail within the active vision budget.
+//
+// A crop that fits inside the budget is enlarged to fill it: the target is
+// snapped to patch multiples, decremented until the token count holds, and the
+// same selected strategy is still applied so future model policies stay
+// interchangeable. A crop already above budget is handed to the active strategy
+// to downscale as it would for a full screenshot. "none" leaves an over-budget
+// crop raw, but still receives the enlarged target for a fitting crop.
+vision_zoom_plan(width, height, policy)
+{
+	raw_w = std.int(width);
+	raw_h = std.int(height);
+	if(raw_w < 1) raw_w = 1;
+	if(raw_h < 1) raw_h = 1;
+
+	stride = std.int(policy.patch_stride ?? DEEPSEEK_PATCH_STRIDE);
+	max_tokens = std.int(policy.max_image_tokens ?? DEEPSEEK_MAX_IMAGE_TOKENS);
+	if(stride < 1) stride = DEEPSEEK_PATCH_STRIDE;
+	if(max_tokens < 1) max_tokens = DEEPSEEK_MAX_IMAGE_TOKENS;
+
+	max_pixels = std.float(max_tokens) * std.float(stride) * std.float(stride);
+	area = std.float(raw_w) * std.float(raw_h);
+
+	if(area > max_pixels)
+	{
+		plan = vision_preprocess_size(raw_w, raw_h, policy);
+		plan.raw_w = raw_w;
+		plan.raw_h = raw_h;
+		plan.width = std.int(plan.width);
+		plan.height = std.int(plan.height);
+		plan.tokens = std.int(plan.tokens);
+		plan.resized = (plan.width != raw_w || plan.height != raw_h);
+		return plan;
+	}
+
+	scale = math.sqrt(max_pixels / area);
+	if(scale > VISION_ZOOM_MAX_SCALE) scale = VISION_ZOOM_MAX_SCALE;
+	long_side = raw_w > raw_h ? raw_w : raw_h;
+	dim_scale = std.float(VISION_ZOOM_MAX_DIMENSION) / std.float(long_side);
+	if(scale > dim_scale) scale = dim_scale;
+	if(scale < 1.0) scale = 1.0;
+
+	target_w = python_round(std.float(raw_w) * scale / std.float(stride)) * stride;
+	target_h = python_round(std.float(raw_h) * scale / std.float(stride)) * stride;
+	if(target_w < stride) target_w = stride;
+	if(target_h < stride) target_h = stride;
+
+	for((target_w / stride) * (target_h / stride) > max_tokens)
+	{
+		if(target_w >= target_h)
+		{
+			target_w -= stride;
+			if(target_w < stride) target_w = stride;
+		}
+		else
+		{
+			target_h -= stride;
+			if(target_h < stride) target_h = stride;
+		}
+	}
+
+	plan = vision_preprocess_size(target_w, target_h, policy);
+	plan.raw_w = raw_w;
+	plan.raw_h = raw_h;
+	plan.width = std.int(plan.width);
+	plan.height = std.int(plan.height);
+	plan.tokens = std.int(plan.tokens);
+	plan.resized = (plan.width != raw_w || plan.height != raw_h);
+	return plan;
+}
+
+// Resize a zoom crop in place to the plan dimensions (or let the strategy plan
+// handle an above-budget crop) and return its geometry contract.
+vision_zoom_preprocess_bitmap(bmp, policy)
+{
+	raw_w = std.int(bmp.width());
+	raw_h = std.int(bmp.height());
+	plan = vision_zoom_plan(raw_w, raw_h, policy);
+	target_w = std.int(plan.width);
+	target_h = std.int(plan.height);
+	if(target_w < 1 || target_h < 1)
+		return None;
+
+	if(target_w != raw_w || target_h != raw_h)
+		bmp.resize_lanczos(target_w, target_h);
+
+	final_w = std.int(bmp.width());
+	final_h = std.int(bmp.height());
+	if(final_w != target_w || final_h != target_h)
+		return None;
+
+	return [
+		raw_w = raw_w,
+		raw_h = raw_h,
+		width = final_w,
+		height = final_h,
+		tokens = std.int(plan.tokens),
+		resized = (final_w != raw_w || final_h != raw_h),
+		strategy = std.string(plan.strategy ?? "none"),
+	];
+}
+
+// Resize a bitmap in place and return its geometry contract. The returned
+// "width"/"height" describe the exact pixels subsequently sent to the model.
+vision_preprocess_bitmap(bmp, policy)
+{
+	raw_w = std.int(bmp.width());
+	raw_h = std.int(bmp.height());
+	plan = vision_preprocess_size(raw_w, raw_h, policy);
+
+	if(std.int(plan.width) != raw_w || std.int(plan.height) != raw_h)
+		bmp.resize_lanczos(std.int(plan.width), std.int(plan.height));
+
+	return [
+		raw_w = raw_w,
+		raw_h = raw_h,
+		width = std.int(bmp.width()),
+		height = std.int(bmp.height()),
+		tokens = std.int(plan.tokens),
+		resized = std.int(plan.resized),
+		strategy = std.string(plan.strategy ?? "none"),
+	];
+}
+
+// Encode the bitmap as JPEG (DeepSeek accepts JPEG, PNG, GIF and WebP, not the
+// BMP written by win32.screenshot). The bitmap pixels are BGR; the kernel
+// transforms them into RGB for the encoder. Returns binary or None.
+vision_encode_jpeg(bmp, quality = 90)
+{
+	w = std.int(bmp.width());
+	h = std.int(bmp.height());
+	if(w < 1 || h < 1)
+		return None;
+	if(std.int(bmp.bytes_per_pixel()) != 3)
+		return None;
+
+	q = std.int(quality ?? 90);
+	if(q < 1) q = 1;
+	if(q > 100) q = 100;
+
+	out = std.buffer();
+	out.resize(w * h * 3);
+
+	launch cu_bgr_to_rgb(out, bmp) : w * h;
+
+	jpeg = nanogui.encode_jpeg(out, w, h, q);
+	if(!jpeg)
+		return None;
+
+	return jpeg;
+}
+
+VISION_STRATEGIES["none"] = vision_strategy_none;
+VISION_STRATEGIES["deepseek_v41"] = vision_strategy_deepseek_v41;

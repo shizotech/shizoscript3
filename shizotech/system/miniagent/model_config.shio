@@ -14,6 +14,10 @@ class ModelConfig {
 	//Generation config
 	max_running_agents = 0;
 
+	//Vision / screenshot preprocessing policy (optional; see
+	//skills/computer_use_on_windows/vision_resize.shio). Empty = model default.
+	vision = [];
+
 	__init__() {
 
 	}
@@ -50,6 +54,7 @@ class ModelConfig {
 		name = "";
 		max_tokens = 128000;
 		max_running_agents = 0;
+		vision = [];
 
 		if(cfg.has("url"))
 			url = std.string(cfg.url);
@@ -62,6 +67,20 @@ class ModelConfig {
 		if(cfg.has("max_running_agents"))
 			max_running_agents = std.int(cfg.max_running_agents);
 
+		if(cfg.has("vision") && std.is_json(cfg.vision) && !std.is_list(cfg.vision))
+			vision = cfg.vision.copy();
+		else if(cfg.has("vision_strategy") || cfg.has("vision_patch_stride") || cfg.has("vision_max_image_tokens") || cfg.has("vision_max_tokens")) {
+			vision = [];
+			if(cfg.has("vision_strategy"))
+				vision.strategy = std.string(cfg.vision_strategy);
+			if(cfg.has("vision_patch_stride"))
+				vision.patch_stride = std.int(cfg.vision_patch_stride);
+			if(cfg.has("vision_max_image_tokens"))
+				vision.max_image_tokens = std.int(cfg.vision_max_image_tokens);
+			else if(cfg.has("vision_max_tokens"))
+				vision.max_image_tokens = std.int(cfg.vision_max_tokens);
+		}
+
 		url = normalize_url(url);
 
 		if(!max_tokens)
@@ -71,13 +90,18 @@ class ModelConfig {
 	}
 
 	to_json() {
-		return [
+		out = [
 			url = url,
 			token = token,
 			name = name,
 			max_tokens = max_tokens,
 			max_running_agents = max_running_agents,
 		];
+
+		if(vision && std.is_json(vision))
+			out.vision = vision;
+
+		return out;
 	}
 
 	summary() {
@@ -96,6 +120,7 @@ class ModelConfig {
 		name = std.string(_name ?? "");
 		max_tokens = std.int(_max_tokens ?? 128000);
 		max_running_agents = std.int(_max_running_agents ?? 0);
+		vision = [];
 
 		if(!max_tokens)
 			max_tokens = 128000;
@@ -197,6 +222,9 @@ class ModelConfig {
 		name = cfg.name;
 		max_tokens = cfg.max_tokens;
 		max_running_agents = cfg.max_running_agents;
+		vision = [];
+		if(cfg.vision && std.is_json(cfg.vision))
+			vision = cfg.vision.copy();
 	}
 
 	copy() {

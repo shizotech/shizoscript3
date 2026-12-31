@@ -101,6 +101,7 @@
               </div>
             </div>
 
+            <div id="sessionFiles" class="session-files hidden" aria-live="polite"></div>
             <div id="chatMessages" class="chat-messages"></div>
             <button id="btnScrollDown" class="scroll-down hidden" title="Jump to the newest message"><i class="fa-solid fa-chevron-down"></i></button>
 
@@ -189,7 +190,12 @@
         <div id="workspaceWhere" class="form-hint"></div>
         <label class="form-label" for="workspaceName">Name</label>
         <input id="workspaceName" type="text" placeholder="My project" autocomplete="off" />
-        <label class="form-label" for="workspacePath">Folder on that node <span class="optional">(optional)</span></label>
+        <div id="workspaceGroupField" class="hidden">
+          <label class="form-label">Nodes to group</label>
+          <div id="workspaceGroupNodes" class="group-nodes"></div>
+          <div class="form-hint">Select the nodes this group manages. The meta agent of this workspace sees and manages their sessions; it has no file tools and delegates work to worker sessions.</div>
+        </div>
+        <label id="workspacePathLabel" class="form-label" for="workspacePath">Folder on that node <span class="optional">(optional)</span></label>
         <input id="workspacePath" type="text" placeholder="" autocomplete="off" spellcheck="false" />
         <div id="workspacePathHint" class="form-hint"></div>
         <label class="form-label" for="workspaceDescription">Description <span class="optional">(optional, helps the gateway to route requests)</span></label>
